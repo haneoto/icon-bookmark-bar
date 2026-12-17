@@ -1,0 +1,267 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #6b7280;
+  --line: rgba(0, 0, 0, .1);
+  --accent: #1a73e8;
+  --hover: rgba(0, 0, 0, .04);
+  --track: rgba(0, 0, 0, .14);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202225;
+    --fg: #e8eaed;
+    --muted: #9aa0a6;
+    --line: rgba(255, 255, 255, .12);
+    --accent: #8ab4f8;
+    --hover: rgba(255, 255, 255, .06);
+    --track: rgba(255, 255, 255, .2);
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  width: 330px;
+  margin: 0;
+  padding: 0 0 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.logo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.logo img {
+  display: block;
+  width: 30px;
+  height: 30px;
+}
+.titles h1 { margin: 0; font-size: 13.5px; font-weight: 650; }
+.titles p { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
+
+main { padding: 4px 14px 0; }
+
+.group {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.group:last-of-type { border-bottom: 0; }
+
+.group h2 {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+/* 开关 */
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+.switch-text { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+.switch-text strong { font-weight: 600; }
+.switch small { color: var(--muted); font-size: 11px; }
+.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.slider {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--track);
+  transition: background .16s ease;
+  flex: 0 0 auto;
+}
+.slider::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
+  transition: transform .16s ease;
+}
+.switch input:checked + .slider { background: var(--accent); }
+.switch input:checked + .slider::after { transform: translateX(16px); }
+.switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 单选 */
+.radios { display: flex; flex-direction: column; gap: 2px; }
+.radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.radio:hover { background: var(--hover); }
+.radio input { margin: 2px 0 0; accent-color: var(--accent); }
+.radio span { display: flex; flex-direction: column; gap: 1px; }
+.radio strong { font-weight: 550; }
+.radio small { color: var(--muted); font-size: 11px; }
+
+/* 复选 */
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.check:hover { background: var(--hover); }
+.check input { accent-color: var(--accent); }
+
+/* 导入备份时的书签处理选择 */
+.backup-ask {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, .38);
+}
+.backup-ask-card {
+  width: 100%;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .28);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.backup-ask-title { font-weight: 600; font-size: 13px; }
+.backup-ask-desc { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.backup-ask-card button {
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  color: inherit;
+  cursor: pointer;
+  text-align: center;
+}
+.backup-ask-card button:hover { background: var(--hover); }
+.backup-ask-card button.danger { color: #c5221f; border-color: rgba(197, 34, 31, .4); }
+.backup-ask-card button.danger:hover { background: rgba(197, 34, 31, .08); }
+.backup-ask-card button.plain { border-color: transparent; color: var(--muted); }
+
+/* 不可逆操作按钮：清空缓存这类，靠颜色提醒一下 */
+button.ghost.danger { color: #c5221f; border-color: rgba(197, 34, 31, .35); }
+button.ghost.danger:hover { background: rgba(197, 34, 31, .07); border-color: rgba(197, 34, 31, .55); }
+
+/* 滑杆 */
+.field { padding: 4px 8px 2px; }
+.field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.field-head label { font-weight: 550; }
+.field-head output { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+input[type="range"] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.note {
+  margin: 6px 8px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.hint {
+  margin: 10px 0 2px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.hint kbd {
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-family: inherit;
+  font-size: 10.5px;
+}
+
+footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--line);
+}
+.ghost {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ghost:hover { background: var(--hover); }
+.status { font-size: 11px; color: var(--muted); }
+
+.ghost.wide {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px;
+}
+
+.diag {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  max-height: 190px;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--hover);
+  color: var(--fg);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

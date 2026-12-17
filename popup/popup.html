@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>图标书签栏 · 设置</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="head">
+    <div class="logo" aria-hidden="true">
+      <img src="../icons/icon128.png" width="30" height="30" alt="" draggable="false" />
+    </div>
+    <div class="titles">
+      <h1>图标书签栏</h1>
+      <p>书签只显示图标，悬停看名称与网址</p>
+    </div>
+  </header>
+
+  <main>
+    <section class="group">
+      <label class="switch">
+        <span class="switch-text">
+          <strong>启用书签栏</strong>
+        </span>
+        <input type="checkbox" id="enabled" />
+        <span class="slider" aria-hidden="true"></span>
+      </label>
+      <p class="note">按 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> 隐藏浏览器自带书签栏，避免出现两条。</p>
+    </section>
+
+    <section class="group">
+      <h2>显示方式</h2>
+      <div class="radios" role="radiogroup" aria-label="显示方式">
+        <label class="radio">
+          <input type="radio" name="mode" value="push" />
+          <span><strong>总是显示</strong></span>
+        </label>
+        <label class="radio">
+          <input type="radio" name="mode" value="autohide" />
+          <span><strong>自动隐藏</strong></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>图标</h2>
+      <div class="field">
+        <div class="field-head">
+          <label for="iconSize">图标尺寸</label>
+          <output id="iconSizeOut">16 px</output>
+        </div>
+        <input type="range" id="iconSize" min="12" max="28" step="1" />
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="itemGap">图标间距</label>
+          <output id="itemGapOut">6 px</output>
+        </div>
+        <input type="range" id="itemGap" min="0" max="24" step="1" />
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="menuIconSize">文件夹内图标尺寸</label>
+          <output id="menuIconSizeOut">15 px</output>
+        </div>
+        <input type="range" id="menuIconSize" min="12" max="28" step="1" />
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="menuFontSize">文件夹内字号</label>
+          <output id="menuFontSizeOut">12.5 px</output>
+        </div>
+        <input type="range" id="menuFontSize" min="10" max="20" step="0.5" />
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="menuRowPadding">文件夹内行高</label>
+          <output id="menuRowPaddingOut">2 px</output>
+        </div>
+        <input type="range" id="menuRowPadding" min="0" max="14" step="1" />
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="menuColumnWidth">文件夹内列宽</label>
+          <output id="menuColumnWidthOut">190 px</output>
+        </div>
+        <input type="range" id="menuColumnWidth" min="120" max="420" step="10" />
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>悬停</h2>
+      <div class="field">
+        <div class="field-head">
+          <label for="hoverOpenDelay">悬停延迟</label>
+          <output id="hoverOpenDelayOut">200 ms</output>
+        </div>
+        <input type="range" id="hoverOpenDelay" min="0" max="2000" step="20" />
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>文件夹菜单</h2>
+      <div class="field">
+        <div class="field-head">
+          <label for="filterThreshold">显示搜索框的条目阈值</label>
+          <output id="filterThresholdOut">12 项</output>
+        </div>
+        <input type="range" id="filterThreshold" min="4" max="60" step="1" />
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="menuColumns">最大列数</label>
+          <output id="menuColumnsOut">自适应</output>
+        </div>
+        <input type="range" id="menuColumns" min="0" max="8" step="1" />
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>书签打开方式</h2>
+      <label class="radio">
+        <input type="checkbox" id="openInNewTab" />
+        <span><strong>在新标签页中打开</strong></span>
+      </label>
+    </section>
+
+    <section class="group">
+      <h2>设置备份</h2>
+      <label class="check"><input type="checkbox" id="backupBookmarks" checked /> 包含书签与图标缓存</label>
+      <button type="button" id="exportAll" class="ghost wide">导出备份</button>
+      <button type="button" id="importAll" class="ghost wide">导入备份</button>
+    </section>
+
+    <section class="group">
+      <h2>维护</h2>
+      <button type="button" id="clearCache" class="ghost wide danger">清空图标缓存</button>
+    </section>
+
+    <section class="group">
+      <h2>自检</h2>
+      <button type="button" id="diagnose" class="ghost wide">检查当前标签页</button>
+      <button type="button" id="probeIcon" class="ghost wide">诊断当前页面的图标</button>
+      <pre id="diagOut" class="diag" hidden></pre>
+    </section>
+  </main>
+
+  <footer>
+    <button type="button" id="reset" class="ghost danger">恢复默认设置</button>
+    <span id="status" class="status" role="status"></span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
