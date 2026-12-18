@@ -229,6 +229,15 @@ async function init() {
 /* ================================================================ */
 
 /**
+ * 导出文件名用的本地时间戳：YYYY-MM-DD-HH-MM-SS。
+ */
+function exportTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+    + '-' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
+}
+
+/**
  * 导出设置与图标缓存成一个 JSON 文件。
  *
  * 为什么需要：未打包扩展的 ID 由绝对路径决定（manifest 里没有 key 时）。
@@ -259,7 +268,7 @@ function bindBackup() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const sizeKb = Math.max(1, Math.round(blob.size / 1024));
     const url = URL.createObjectURL(blob);
-    const stamp = new Date().toISOString().slice(0, 10);
+    const stamp = exportTimestamp();
     const link = document.createElement('a');
     link.href = url;
     link.download = '图标书签栏备份-' + stamp + '.json';

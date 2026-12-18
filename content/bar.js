@@ -3770,6 +3770,15 @@
   }
 
   /**
+   * 导出文件名用的本地时间戳：YYYY-MM-DD-HH-MM-SS。
+   */
+  function exportTimestamp(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+      + '-' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
+  }
+
+  /**
    * 导出书签栏为 HTML 文件并触发下载。
    * 用 Blob + <a download>，不需要 downloads 权限。
    */
@@ -3802,7 +3811,7 @@
       ''
     ].join('\n');
 
-    const stamp = new Date().toISOString().slice(0, 10);
+    const stamp = exportTimestamp();
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
