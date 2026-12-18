@@ -229,12 +229,12 @@ async function init() {
 /* ================================================================ */
 
 /**
- * 导出文件名用的本地时间戳：YYYY-MM-DD-HH-MM-SS。
+ * 导出文件名用的本地时间戳：YYYY-MM-DD_HH-MM-SS。
  */
 function exportTimestamp(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
-    + '-' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
+    + '_' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
 }
 
 /**
@@ -271,7 +271,7 @@ function bindBackup() {
     const stamp = exportTimestamp();
     const link = document.createElement('a');
     link.href = url;
-    link.download = '图标书签栏备份-' + stamp + '.json';
+    link.download = '图标书签栏备份_' + stamp + '.json';
     document.body.appendChild(link);
     link.click();
     link.remove();

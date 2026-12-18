@@ -3770,12 +3770,12 @@
   }
 
   /**
-   * 导出文件名用的本地时间戳：YYYY-MM-DD-HH-MM-SS。
+   * 导出文件名用的本地时间戳：YYYY-MM-DD_HH-MM-SS。
    */
   function exportTimestamp(date = new Date()) {
     const pad = (n) => String(n).padStart(2, '0');
     return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
-      + '-' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
+      + '_' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
   }
 
   /**
@@ -3816,7 +3816,7 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = '书签栏-' + stamp + '.html';
+    a.download = '书签栏_' + stamp + '.html';
     a.style.display = 'none';
     document.documentElement.appendChild(a);
     a.click();
