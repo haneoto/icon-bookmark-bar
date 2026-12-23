@@ -52,6 +52,24 @@ const HD_MAX_BYTES = 512 * 1024;  // 单个图标体积上限
 const HD_HTML_BYTES = 300 * 1024; // 只读页面开头这么多字节来解析 <link>
 const HD_MAX_CANDIDATES = 4;      // 每个站点最多试几个候选图标（串行，命中就停）
 
+/* 扩展读不到首页 HTML 的站点：直接尝试其页面实际声明的静态图标地址。
+ * chromewebstore.google.com 是 Chrome 的受保护源，Service Worker 里 fetch 首页
+ * 会被当成跨域请求拦截（实测 CDP：MissingAllowOriginHeader），解析不到 <link rel=icon>；
+ * 它的 /favicon.ico、/apple-touch-icon*.png 又全部 404，只有下面这些 ssl.gstatic.com
+ * 上的图标能正常下载（144px PNG）。HTML 能读到时候选仍以页面声明为准。 */
+const CHROME_WEB_STORE_ICONS = [
+  'https://ssl.gstatic.com/chrome/webstore/images/icon_144px.png',
+  'https://ssl.gstatic.com/chrome/webstore/images/icon_96px.png',
+  'https://ssl.gstatic.com/chrome/webstore/images/icon_48px.png'
+];
+const HD_KNOWN_FALLBACK_ICONS = new Map([
+  // 新版商店域名。
+  ['https://chromewebstore.google.com', CHROME_WEB_STORE_ICONS],
+  // 旧版商店域名：旧书签仍是 https://chrome.google.com/webstore/...，访问时 301 到新站，
+  // 但缓存按书签原 URL 的 origin 记；旧域名同样是受保护源，读不到 HTML 也取不到 /favicon.ico。
+  ['https://chrome.google.com', CHROME_WEB_STORE_ICONS]
+]);
+
 /* 持久化缓存：Service Worker 一重启内存就清空，只靠内存缓存会让每个书签
  * 在每次浏览器重启后都重新抓一遍首页 + 若干张图，几十个站点叠加就是
  * 「连接数爆炸」。把结果落到 chrome.storage.local，重启后直接命中。 */
@@ -224,6 +242,9 @@ async function getFaviconDataUrl(pageUrl, size = 32) {
 
   if (faviconCache.size >= FAVICON_CACHE_MAX) faviconCache.clear();
   faviconCache.set(key, { value, time: Date.now() });
+  // 本地图标库的兜底图也持久化到该 origin 的记录里（可选字段 fallback）。
+  // 高清抓不到时，下次重启首帧就能直接显示上次的兜底图，不再先闪首字母。
+  if (value) await persistFallbackIcon(pageUrl, value);
   return value;
 }
 
@@ -714,6 +735,7 @@ function fetchHdIconDetailsFromNetwork(origin) {
     const candidates = [
       ...parsed.icon,
       ...parsed.touch,
+      ...(HD_KNOWN_FALLBACK_ICONS.get(origin) || []),
       origin + '/favicon.ico',
       origin + '/apple-touch-icon.png',
       origin + '/apple-touch-icon-precomposed.png'
@@ -1084,9 +1106,9 @@ function evictMemoryIcons() {
 }
 
 /**
- * 把记录里的可选字段（失败时间、确认时间、来源元数据）原样复制到目标对象。
+ * 把记录里的可选字段（失败时间、确认时间、来源元数据、本地兜底图）原样复制到目标对象。
  * 字段缺失或类型不对就不写，保证旧版本只有 value/time 的记录也能读取。
- * @template {{failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}} T
+ * @template {{failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string, fallback?: string}} T
  * @param {any} source
  * @param {T} target
  * @returns {T}
@@ -1107,6 +1129,9 @@ function copyHdOptionalFields(source, target) {
   }
   if (typeof source.pageUrl === 'string' && source.pageUrl) {
     target.pageUrl = source.pageUrl;
+  }
+  if (typeof source.fallback === 'string' && source.fallback.startsWith('data:image/')) {
+    target.fallback = source.fallback;
   }
   return target;
 }
@@ -1254,6 +1279,25 @@ async function persistHdIcon(origin, value, stamp = {}) {
   // 每次重启都会被忘掉，于是每次都要重新抓一遍首页 + 几张图。
   // 靠 HD_TTL_FAIL（30 分钟）兜底过期，不会永久钉死。
   if (typeof value !== 'string' && value !== null) return 'skip';
+  const key = HD_STORE_PREFIX + origin;
+  // 高清抓取失败重写失败记录时，保留之前持久化的本地兜底图（fallback），
+  // 否则每重试一次高清就把重启首帧要用的兜底图弄丢了。
+  let preservedFallback = '';
+  if (value === null) {
+    if (typeof stamp.fallback === 'string' && stamp.fallback.startsWith('data:image/')) {
+      preservedFallback = stamp.fallback;
+    } else {
+      try {
+        const prevData = await chrome.storage.local.get(key);
+        const prev = prevData && prevData[key];
+        if (prev && typeof prev.fallback === 'string' && prev.fallback.startsWith('data:image/')) {
+          preservedFallback = prev.fallback;
+        }
+      } catch {
+        /* 读不到旧记录就不带兜底图 */
+      }
+    }
+  }
   // 超大图标不再直接丢弃：先尝试压缩到上限内再存。
   // 丢弃的后果是「这个站点每次重启都要重抓」，用户会看到图标先变占位再出现。
   if (typeof value === 'string' && value.length > HD_STORE_MAX_BYTES) {
@@ -1280,7 +1324,7 @@ async function persistHdIcon(origin, value, stamp = {}) {
   if (typeof stamp.pageUrl === 'string' && stamp.pageUrl) {
     record.pageUrl = stamp.pageUrl;
   }
-  const key = HD_STORE_PREFIX + origin;
+  if (preservedFallback) record.fallback = preservedFallback;
   try {
     const index = { ...(await loadHdIndex()) };
     index[origin] = now;
@@ -1319,6 +1363,44 @@ async function persistHdIcon(origin, value, stamp = {}) {
 }
 
 /**
+ * 把 Chrome 本地图标库的兜底图写进该 origin 已有记录的 `fallback` 可选字段。
+ * 只附加、不新建记录、不改 value/time：高清失败记录仍是失败（后台照旧在 30 分钟后
+ * 重试高清），高清成功记录也不降级。重启后内容脚本直读 storage.local 时，
+ * 没有高清图就先用这张上次的兜底图直接出首帧，不必先画首字母再等异步取图。
+ * @param {string} pageUrl
+ * @param {string} dataUrl
+ * @returns {Promise<boolean>}
+ */
+async function persistFallbackIcon(pageUrl, dataUrl) {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return false;
+  let origin = '';
+  try {
+    const parsed = new URL(pageUrl);
+    if (!/^https?:$/.test(parsed.protocol)) return false;
+    origin = parsed.origin;
+  } catch {
+    return false;
+  }
+  if (!origin) return false;
+  const key = HD_STORE_PREFIX + origin;
+  try {
+    const data = await chrome.storage.local.get(key);
+    const entry = data && data[key];
+    if (!entry || typeof entry.time !== 'number') return false;
+    if (entry.ver != null && entry.ver !== HD_CACHE_VER) return false;
+    // 已有高清成功图就不需要低清兜底；失败记录（value:null）才附加。
+    if (typeof entry.value === 'string' && entry.value) return false;
+    if (entry.fallback === dataUrl) return true;
+    await chrome.storage.local.set({ [key]: { ...entry, fallback: dataUrl } });
+    const mem = hdIconCache.get(origin);
+    if (mem) mem.fallback = dataUrl;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 删除某个 origin 的持久化缓存。
  * @param {string} origin
  */
@@ -1338,6 +1420,59 @@ async function dropStoredHdIcon(origin) {
   } catch {
     /* 忽略 */
   }
+}
+
+/**
+ * 清掉已知静态图标源的旧失败记录（value 为 null）。这些站点以前读不到 HTML、
+ * 兜底路径也全是 404，失败记录要等 30 分钟才过期，期间重启都只会显示首字母。
+ * 更新到带静态候选的版本时作废它们，下一次预热就能直接抓到并落盘。
+ */
+async function dropStaleKnownIconFailures() {
+  for (const origin of HD_KNOWN_FALLBACK_ICONS.keys()) {
+    try {
+      const key = HD_STORE_PREFIX + origin;
+      const data = await chrome.storage.local.get(key);
+      const entry = data && data[key];
+      if (!entry) continue;
+      if (typeof entry.value === 'string' && entry.value) continue;
+      await dropStoredHdIcon(origin);
+      hdIconCache.delete(origin);
+    } catch {
+      /* 清理失败不影响启动，30 分钟冷却过后仍会重抓 */
+    }
+  }
+}
+
+/**
+ * 更新后主动补齐收藏在文件夹里的已知商店图标。
+ * 内容脚本的启动预热只覆盖书签栏第一层；文件夹要等用户展开时才读缓存。
+ * 旧版本留下的又只是失败记录，更新清理后文件夹里其实还没有图可读；
+ * 所以更新/重载时按当前书签实际用到的已知 origin 抓一次（通常只有 1 个），
+ * 让用户不必编辑书签、也不必先把鼠标悬停在那一行上。
+ * 已有成功图不重抓，抓取仍走原有 resolveHdIcon/persistHdIcon 流程。
+ * @returns {Promise<string[]>} 本次成功补齐的 origin
+ */
+async function warmKnownBookmarkedIcons() {
+  let tree;
+  try {
+    tree = await getBookmarkBarTree();
+  } catch {
+    return [];
+  }
+  const origins = [...collectHttpOrigins(tree.children || [])]
+    .filter((origin) => HD_KNOWN_FALLBACK_ICONS.has(origin));
+  const warmed = [];
+  for (const origin of origins) {
+    try {
+      const stored = await readStoredHdIcon(origin);
+      if (typeof stored === 'string' && stored) continue;
+      const dataUrl = await resolveHdIcon(origin + '/');
+      if (typeof dataUrl === 'string' && dataUrl) warmed.push(origin);
+    } catch {
+      /* 单个源失败不影响其他源或更新流程；下次打开/悬停仍按原规则重试 */
+    }
+  }
+  return warmed;
 }
 
 /**
@@ -2657,4 +2792,16 @@ if (chrome.tabs && chrome.tabs.onZoomChange && typeof chrome.tabs.onZoomChange.a
  * 失效时暂存待打开的地址并刷新页面，由刷新后的新脚本接着打开。 */
 chrome.runtime.onInstalled.addListener((details) => {
   console.info('[图标书签栏] 已安装/更新：', details.reason);
+  // v1.29.35：Chrome 应用商店改用已知静态候选，旧版本留下的失败记录立即作废。
+  // 更新与重载都清一次（全新安装没有记录，空跑无副作用）。
+  // v1.29.37：清完旧失败记录后，顺带补齐书签（含文件夹内）里实际用到的已知商店图标。
+  void (async () => {
+    await dropStaleKnownIconFailures();
+    try {
+      const warmed = await warmKnownBookmarkedIcons();
+      if (warmed.length) console.info('[图标书签栏] 已补齐已知商店图标：', warmed);
+    } catch {
+      /* 更新补偿失败不阻塞安装流程 */
+    }
+  })();
 });

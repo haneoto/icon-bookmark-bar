@@ -587,7 +587,13 @@
       try {
         chrome.runtime.sendMessage({ type: 'ibb:get-favicon', url }, (response) => {
           void chrome.runtime.lastError;
-          resolve(response && response.ok ? response.dataUrl : null);
+          const dataUrl = response && response.ok && typeof response.dataUrl === 'string' ? response.dataUrl : null;
+          if (dataUrl) {
+            // 记进内存：本页后续重绘（刷新书签、设置变化）也能直接用兜底图。
+            const origin = originOf(url);
+            if (origin) FB_READY.set(origin, dataUrl);
+          }
+          resolve(dataUrl);
         });
       } catch {
         resolve(null);
@@ -602,6 +608,9 @@
   /* 已缓存好的高清图标：渲染前从后台批量取一次，命中就能首帧直接上高清图，
    * 不用先显示 16px 再等异步替换（那种「先糊后清」正是重启后最显眼的破绽）。 */
   const HD_READY = new Map(); // origin -> dataUrl
+  /* 上次显示过的 Chrome 本地图标库兜底图（低清，来自 hd 记录的 fallback 字段）。
+   * 高清没抓到或失败记录过期时，首帧先直接显示它，再照常尝试升级高清。 */
+  const FB_READY = new Map(); // origin -> dataUrl
   /* 后台已确认「这个站点没有可用高清图标」的 origin。这些站点直接首帧落
    * 首字母块，不再每次加载都走一遍「试本地图标 → 失败 → 降级」的链路。 */
   const HD_MISSING = new Set();
@@ -620,6 +629,15 @@
   // 与后台保持一致：成功图标永久有效、没有时间 TTL；只有失败记录保留 30 分钟。
   // 用户访问过站点后 Chrome 图标库就有图标了，太长的失败缓存会把新图标挡住。
   const HD_TTL_FAIL_MS = 30 * 60 * 1000;
+
+  /* 与 background.js 的 HD_KNOWN_FALLBACK_ICONS 对应：这些 origin 有已知的静态图标地址。
+   * 普通站点只预取书签栏第一层；这里有稳定来源，收藏在文件夹深处也值得在页面加载后
+   * 自动补抓一次（仅首次/重试到期），这样首次展开文件夹就不用等悬停或手动刷新。
+   * 正式候选列表与下载校验仍只在后台维护，这里只用来挑选书签。 */
+  const BUILTIN_ICON_ORIGINS = new Set([
+    'https://chromewebstore.google.com',
+    'https://chrome.google.com'
+  ]);
 
   /* 本页面内已经排过补抓队的 origin。refresh() 会被多次调用，
    * 没有这个集合就会对同一站点反复发补抓请求。 */
@@ -655,18 +673,45 @@
   }
 
   /**
+   * 递归挑出收藏在任意层级、且后台有已知静态图标候选的书签 URL。
+   * 只用于定向预热这些少量 origin，不改变其他文件夹条目的按需加载。
+   * @param {any[]} nodes
+   * @param {string[]} out
+   */
+  function collectBuiltinIconUrls(nodes, out = []) {
+    for (const node of nodes || []) {
+      if (typeof node.url === 'string') {
+        if (!/^https?:/i.test(node.url)) continue;
+        const origin = originOf(node.url);
+        if (origin && BUILTIN_ICON_ORIGINS.has(origin)) out.push(node.url);
+      } else if (Array.isArray(node.children)) {
+        collectBuiltinIconUrls(node.children, out);
+      }
+    }
+    return out;
+  }
+
+  /**
    * 向后台批量要「已经在缓存里」的高清图标，填充 HD_READY。
    * 只读缓存、不发网络请求，所以很快；万一后台冷启动慢，最多等 900ms 就放行。
    * @param {any[]} nodes
    */
   async function warmHdIcons(nodes) {
-    // 只预取书签栏**第一层**的书签。
+    // 预取书签栏**第一层**的书签；唯一例外是后台有已知静态图标源的商店书签，
+    // 无论藏在哪层文件夹都一并直读/预热（数量极少，不会重现全树 641 个 origin 的问题）。
     // 之前递归收集了所有子文件夹（用户那里是 641 个 origin），但绝大多数
     // 在首屏根本看不见，白白查了 570 个空键，还拖慢首帧。
     // 文件夹内的图标由「打开菜单时补抓」负责。
     const urls = [];
+    const seen = new Set();
     for (const node of nodes || []) {
-      if (typeof node.url === 'string' && /^https?:/i.test(node.url)) urls.push(node.url);
+      if (typeof node.url === 'string' && /^https?:/i.test(node.url)) {
+        urls.push(node.url);
+        seen.add(node.url);
+      }
+    }
+    for (const url of collectBuiltinIconUrls(nodes)) {
+      if (!seen.has(url)) { urls.push(url); seen.add(url); }
     }
     if (!urls.length) return;
 
@@ -743,6 +788,10 @@
       if (!entry || typeof entry.time !== 'number') continue;
       if (entry.ver !== HD_CACHE_VER) continue; // 旧结构缓存，交给后台重抓
       const value = typeof entry.value === 'string' && entry.value ? entry.value : null;
+      if (typeof entry.fallback === 'string' && entry.fallback.startsWith('data:image/')) {
+        // 低清兜底图没有时间 TTL：哪怕高清失败记录已过期，也先显示上次的图标。
+        FB_READY.set(origin, entry.fallback);
+      }
       if (value) {
         // 成功的图标永久可用，不管缓存多久都直接显示；是否更新只由访问触发。
         HD_READY.set(origin, value);
@@ -754,6 +803,7 @@
       mode: 'direct-ok',
       origins: origins.length,
       ready: HD_READY.size,
+      fallback: FB_READY.size,
       missing: HD_MISSING.size,
       keysAsked: keys.length,
       gotKeys: Object.keys(data).length,
@@ -900,6 +950,8 @@
           if (miss) for (const origin of miss) HD_MISSING.add(origin);
           const root = grid || (state.bar ? state.bar : null);
           if (root) paintReadyIcons(root);
+          // 补抓完成时若有文件夹菜单开着，也把里面还在占位的同一站点一并换成高清图。
+          for (const entry of state.menus) if (entry && entry.el) paintReadyIcons(entry.el);
         });
       });
     } catch {
@@ -968,12 +1020,34 @@
   }
 
   /**
+   * 用持久化的本地兜底图直接生成 <img>。
+   * @param {{title: string, url: string}} node
+   * @param {string} dataUrl
+   * @param {boolean} requested true = 不再升级（高清已确认不可用）
+   */
+  function fallbackImgFromCache(node, dataUrl, requested) {
+    const img = document.createElement('img');
+    img.className = 'fav';
+    img.alt = '';
+    img.draggable = false;
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    img.dataset.ibbUrl = node.url || '';
+    img.dataset.ibbFallback = 'true';
+    if (requested) img.dataset.hdRequested = 'true';
+    img.src = dataUrl;
+    return img;
+  }
+
+  /**
    * 创建图标元素。
    *
    * 三条渲染路径，互斥：
    *  1) 缓存命中高清图 → 首帧直接 <img>，不闪。
-   *  2) 已知拿不到高清图 → 首帧直接首字母块，不发请求。
-   *  3) 冷缓存 → **先用首字母块占位**，同时去抓；抓到后原地换成 <img>。
+   *  2) 已知拿不到高清图 → 有上次持久化的本地兜底图就直接显示它，否则首帧首字母块、
+   *     异步问 Chrome 本地图标库，拿不到就保持首字母。
+   *  3) 冷缓存或失败记录已过期 → 有本地兜底图先显示它、没有才用首字母块占位，
+   *     同时照常尝试高清升级；拿到后原地换成 <img>。
    *
    * 关键：第 3 条不再用 /_favicon/ 占位。图标库没有该站点时它返回的是
    * Chrome 通用地球图标，会先闪一个地球再变成真实图标 —— 那正是用户看到的
@@ -997,6 +1071,7 @@
     const origin = originOf(node.url);
     const ready = origin ? HD_READY.get(origin) : '';
     const knownMissing = origin ? HD_MISSING.has(origin) : false;
+    const cachedFallback = origin ? FB_READY.get(origin) : '';
 
     // 路径 1：缓存命中，首帧就是高清图
     if (ready) {
@@ -1017,6 +1092,8 @@
     // 以前这里直接返回首字母块，导致「打开过网站、Chrome 标签页上都有图标了，
     // 书签栏却还是字母」。
     if (knownMissing) {
+      // 上次已经拿到过本地兜底图：首帧直接显示它，不再先画首字母等后台应答。
+      if (cachedFallback) return fallbackImgFromCache(node, cachedFallback, true);
       const fallback = document.createElement('img');
       fallback.className = 'fav';
       fallback.alt = '';
@@ -1041,10 +1118,17 @@
       return tile;
     }
 
-    // 路径 3：冷缓存。先用首字母块占位（不用 /_favicon/，避免地球图标闪现）
-    const placeholder = letterTile(node.title, node.url);
-    placeholder.dataset.ibbUrl = node.url || '';
-    placeholder.dataset.ibbPlaceholder = 'true';
+    // 路径 3：冷缓存，或高清失败记录已过期。
+    // 有上次持久化的本地兜底图就先显示它（不标 hdRequested，仍会照常升级高清）；
+    // 完全没有才用首字母块占位（不用 /_favicon/ 直接当占位，避免地球图标闪现）。
+    let placeholder;
+    if (cachedFallback) {
+      placeholder = fallbackImgFromCache(node, cachedFallback, false);
+    } else {
+      placeholder = letterTile(node.title, node.url);
+      placeholder.dataset.ibbUrl = node.url || '';
+      placeholder.dataset.ibbPlaceholder = 'true';
+    }
 
     /** 把占位块换成真实图标 */
     const apply = (dataUrl) => {
@@ -2157,7 +2241,12 @@
   /* 下拉菜单                                                          */
   /* ================================================================ */
 
+  // 每次打开/关闭菜单都递增；openMenu 直读 storage 期间若被更新的一次打开或关闭取代，
+  // 旧的异步流程必须放弃挂载，避免关掉后菜单又冒出来或两个菜单叠在一起。
+  let menuOpenSeq = 0;
+
   function closeMenus() {
+    menuOpenSeq += 1;
     cancelHoverClose();
     cancelHoverOpen();
     for (const entry of state.menus) {
@@ -2201,7 +2290,15 @@
     const delay = hoverOpenDelay();
     // 打开后标记「这次是悬停打开的」，供 click 区分「悬停刚弹出」与「用户点开的」
     const run = () => {
-      open();
+      const result = open();
+      if (result && typeof result.then === 'function') {
+        // openMenu 现在要先直读 storage.local 取该文件夹的缓存图标，菜单会晚几毫秒挂载；
+        // byHover 必须标在实际挂载的那一项上，否则随后点击会被当成再次展开。
+        result.then((entry) => {
+          if (entry && state.menus.includes(entry)) entry.byHover = true;
+        }).catch(() => {});
+        return;
+      }
       const entry = state.menus[state.menus.length - 1];
       if (entry) entry.byHover = true;
     };
@@ -2411,7 +2508,8 @@
     for (const child of children) {
       if (typeof child.url !== 'string') continue;
       const origin = originOf(child.url);
-      if (!origin || HD_READY.has(origin)) continue;
+      // 直读预热已经填过高清或兜底图的 origin 无需再问后台；显示已经就位。
+      if (!origin || HD_READY.has(origin) || FB_READY.has(origin)) continue;
       urls.push(child.url);
     }
     if (!urls.length) return;
@@ -2608,8 +2706,10 @@
    * @param {Element} anchor
    * @param {{title: string, children?: any[]}} node
    * @param {number} depth
+   * @returns {Promise<{el: HTMLElement, anchor: Element, node: any} | null>} 实际挂载的菜单项；被取代或已关闭时为 null
    */
-  function openMenu(anchor, node, depth) {
+  async function openMenu(anchor, node, depth) {
+    const openSeq = ++menuOpenSeq;
     cancelHoverClose();
     closeMenusBeyond(depth - 1);
     if (state.menus.length > depth) {
@@ -2633,6 +2733,24 @@
     });
 
     const children = Array.isArray(node.children) ? node.children : [];
+    // 文件夹菜单和书签栏顶层走同一条首帧路径：建行之前直接读 storage.local，
+    // 把该文件夹内已缓存的高清图/上次兜底图先放进 HD_READY/FB_READY。
+    // 这样重启后展开文件夹首帧就是图标，不必等 Service Worker 冷启动回消息
+    // 再补画（以前要过几秒才从首字母变成图标）。只读该层直接子项的键，
+    // 不递归子文件夹、不发网络请求；没缓存过的行仍保持按需加载。
+    if (children.length) {
+      const preloadUrls = [];
+      for (const child of children) {
+        if (typeof child.url !== 'string' || !/^https?:/i.test(child.url)) continue;
+        const origin = originOf(child.url);
+        if (!origin || HD_READY.has(origin) || FB_READY.has(origin) || HD_MISSING.has(origin)) continue;
+        preloadUrls.push(child.url);
+      }
+      if (preloadUrls.length) {
+        await readStoredIconsDirect(preloadUrls);
+        if (openSeq !== menuOpenSeq || !anchor.isConnected) return null;
+      }
+    }
     let input = null;
 
     if (children.length > clamp(state.settings.filterThreshold, 3, 200)) {
@@ -2679,7 +2797,8 @@
     }
 
     state.layer.appendChild(menu);
-    state.menus.push({ el: menu, anchor, node });
+    const entry = { el: menu, anchor, node };
+    state.menus.push(entry);
     if (anchor.dataset) anchor.dataset.open = 'true';
 
     // 定位：优先贴 anchor 下方，越界则翻转到上方/左侧
@@ -2714,7 +2833,7 @@
     menu.style.top = Math.max(edge, top) + 'px';
 
     if (input) input.focus({ preventScroll: true });
-    return menu;
+    return entry;
   }
 
   /**
@@ -4946,8 +5065,14 @@
         if (cached && !state.tree) {
           diag.treeSource = 'cache';
           state.tree = cached;
+          // 首帧前先直读本地图标缓存：命中就首帧直接出站点图标，不再先画首字母
+          // 占位、等后台返回书签树重绘后才换图。正常情况下只读 storage.local，
+          // 不唤醒后台、不发网络请求；未缓存的仍走原来的占位与补抓路径。
+          await warmHdIcons(cached.children);
           renderBar();
           if (state.bar) paintMissingIcons(state.bar);
+          // 已知商店书签若在文件夹里且还没缓存，页面一显示就定向补抓，不等用户展开。
+          warmMissingIcons(collectBuiltinIconUrls(cached.children), state.bar);
           measureHeight();
           applyPageOffset();
           applyAutohide();
@@ -4981,6 +5106,9 @@
     const visibleUrls = [];
     for (const node of barNodes) {
       if (typeof node.url === 'string' && /^https?:/i.test(node.url)) visibleUrls.push(node.url);
+    }
+    for (const url of collectBuiltinIconUrls(barNodes)) {
+      if (!visibleUrls.includes(url)) visibleUrls.push(url);
     }
     warmMissingIcons(visibleUrls, state.bar);
     noteStage('layout');
