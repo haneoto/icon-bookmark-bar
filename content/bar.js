@@ -763,9 +763,59 @@
   }
 
   /**
-   * 告诉后台「用户刚打开了这个页面」，由后台复查该站点已缓存图标的更新。
-   * 只在真实页面加载时调用；不阻塞渲染，也不主动改界面：
-   * 后台抓到不同图标才推送 ibb:hd-icon-updated，同图或失败则什么都不变。
+   * 读取当前页面 DOM 声明的图标候选（rel=icon / apple-touch-icon）。
+   * 规则与后台 iconCandidatesFromHtml 保持一致：排除 mask-icon，按声明的
+   * sizes 从大到小排，最多 16 个；地址以当前页面 URL 为基准解析。
+   * 这一步只读已经加载的 DOM，不发任何网络请求。
+   * @returns {{icon: string[], touch: string[]}}
+   */
+  function readPageIconCandidates() {
+    /** @type {{url: string, size: number, kind: 'icon'|'touch'}[]} */
+    const found = [];
+    try {
+      const links = document.querySelectorAll('link[rel][href]');
+      for (const link of links) {
+        const rel = String(link.getAttribute('rel') || '').toLowerCase().trim();
+        const isTouch = rel.indexOf('apple-touch-icon') !== -1;
+        const isIcon = rel.split(/\s+/).some((token) => token === 'icon');
+        if (!isTouch && !isIcon) continue;
+        const href = link.getAttribute('href') || '';
+        if (!href) continue;
+
+        let size = 0;
+        const rawSizes = String(link.getAttribute('sizes') || '').toLowerCase();
+        for (const part of rawSizes.split(/\s+/)) {
+          if (part === 'any') { size = Math.max(size, 9999); continue; }
+          const num = parseInt(part, 10);
+          if (Number.isFinite(num)) size = Math.max(size, num);
+        }
+        if (isTouch) size = Math.max(size, 152);
+        if (/\.svg(\?|$)/i.test(href)) size = Math.max(size, 9999);
+
+        try {
+          const resolved = new URL(href, location.href);
+          if (!/^https?:$/.test(resolved.protocol)) continue;
+          found.push({ url: resolved.href, size, kind: isTouch ? 'touch' : 'icon' });
+        } catch {
+          /* 非法地址跳过 */
+        }
+      }
+    } catch {
+      return { icon: [], touch: [] };
+    }
+    found.sort((a, b) => b.size - a.size);
+    const pick = (kind) => found
+      .filter((item) => item.kind === kind)
+      .map((item) => item.url)
+      .slice(0, 16);
+    return { icon: pick('icon'), touch: pick('touch') };
+  }
+
+  /**
+   * 告诉后台「用户刚打开了这个页面」，并带上页面已经声明的图标候选，
+   * 由后台判断声明地址是否变化、是否到了 7 天复查时间。只在真实页面加载时
+   * 调用；不阻塞渲染，也不主动改界面：后台抓到不同图标才推送
+   * ibb:hd-icon-updated，同图或失败则保留原图。
    */
   function notifyIconVisit() {
     let url = '';
@@ -775,17 +825,38 @@
       return;
     }
     if (!/^https?:\/\//i.test(url)) return;
+
+    const send = () => {
+      let candidates = { icon: [], touch: [] };
+      try {
+        candidates = readPageIconCandidates();
+      } catch {
+        /* 读不到候选就不带，后台会按 checkedAt 做周期复查兜底 */
+      }
+      try {
+        chrome.runtime.sendMessage({ type: 'ibb:refresh-icon-on-visit', url, candidates }, (response) => {
+          void chrome.runtime.lastError;
+          // 正常路径由后台广播就地换图；这里用本次应答再兜底应用一次，幂等。
+          if (response && response.ok && response.changed && response.dataUrl) {
+            applyUpdatedHdIcon(response.origin, response.dataUrl);
+          }
+        });
+      } catch {
+        /* 扩展上下文失效时忽略，不影响页面 */
+      }
+    };
+
+    // boot() 可能在 document_start 后很快完成，此时 <head> 里的 <link> 还没解析；
+    // 等 DOMContentLoaded 再读声明，才能拿到页面真正的图标候选。
     try {
-      chrome.runtime.sendMessage({ type: 'ibb:refresh-icon-on-visit', url }, (response) => {
-        void chrome.runtime.lastError;
-        // 正常路径由后台广播就地换图；这里用本次应答再兜底应用一次，幂等。
-        if (response && response.ok && response.changed && response.dataUrl) {
-          applyUpdatedHdIcon(response.origin, response.dataUrl);
-        }
-      });
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', send, { once: true });
+        return;
+      }
     } catch {
-      /* 扩展上下文失效时忽略，不影响页面 */
+      /* 读不到状态就立即尝试 */
     }
+    send();
   }
 
   /**

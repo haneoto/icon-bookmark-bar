@@ -17,11 +17,19 @@ const faviconCache = new Map();
 
 /* 高清图标缓存：按站点来源（origin）缓存，同一站点多个书签共用。
  *
- * 成功抓到的图标永久保留，没有时间 TTL：不访问的站点不会自己变。只有用户
- * 实际打开该站点的页面时，才顺便在后台复查一次，抓到不同的图标就替换；
- * 相同或抓取失败都继续用原图。用户也可随时右键「刷新图标」强制重抓。
+ * 成功抓到的图标永久保留，没有删除型 TTL：不访问的站点不会自己变。访问站点
+ * 时，内容脚本把当前页面声明的图标候选交给后台：声明地址变了就立即下载新图
+ * 比较；声明没变则按 checkedAt（上次成功联网确认时间）每 7 天最多复查一次。
+ * 相同或抓取失败都继续用旧图。用户也可随时右键「刷新图标」强制重抓。
  * 只有手动刷新 / 清空、缓存结构版本变化，或站点数超过 HD_STORE_LIMIT
  * 被淘汰时，旧图标才会真正移除。 */
+// 页面声明的候选地址没变时，距上次成功联网确认满这么久才重新下载图标核对
+// 内容（7 天，与原生 favicon 的复查节奏一致）。这是「复查间隔」，不是删除
+// 期限：未到期的图标照常命中，未访问的站点永不触发，没有定时器。
+const HD_REVALIDATE_MS = 7 * 24 * 60 * 60 * 1000;
+// 页面声明候选的上限。内容脚本与后台解析必须用同一上限与排序，候选指纹才能
+// 对上；只影响记录与比较，真正下载时仍按 HD_MAX_CANDIDATES 截断。
+const HD_DECLARED_MAX = 16;
 // 访问复查失败（站点临时不可达、超时等）后的冷静期：保留旧图，期间再访问
 // 同一站点也不重复联网；过了这段时间，下次访问才再试。
 const HD_VISIT_RETRY_MS = 30 * 60 * 1000;
@@ -82,10 +90,12 @@ const hdStats = {
   tooLarge: 0
 };
 
-/** @type {Map<string, {value: string|null, time: number, failedAt?: number}>} */
+/** @type {Map<string, {value: string|null, time: number, failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}>} */
 const hdIconCache = new Map();
-/** @type {Map<string, Promise<string|null>>} */
+/** @type {Map<string, Promise<{value: string, sourceUrl: string, pageKey: string, pageUrl: string}|null>>} */
 const hdInflight = new Map();
+/** @type {Set<string>} 正在执行访问复查（候选比对 / 周期复查）的 origin，避免多标签页重复请求 */
+const hdRefreshing = new Set();
 
 /* 全局限并发：同时最多抓 2 个站点。没有这道闸门时，一屏几十个书签会
  * 在同一瞬间各自发起首页请求，浏览器的连接数直接拉满。 */
@@ -423,6 +433,72 @@ function iconCandidatesFromHtml(html, baseUrl) {
 }
 
 /**
+ * 规整页面声明的图标候选：只接受 http(s) 绝对地址，按原顺序截断。
+ * 后台解析首页 HTML 与内容脚本上报 DOM 声明都走这里，保证两侧指纹一致。
+ * @param {{icon?: string[], touch?: string[]}|null|undefined} parsed
+ * @returns {{icon: string[], touch: string[]}}
+ */
+function sanitizeDeclaredCandidates(parsed) {
+  /** @type {{icon: string[], touch: string[]}} */
+  const out = { icon: [], touch: [] };
+  for (const kind of ['icon', 'touch']) {
+    const list = parsed && Array.isArray(parsed[kind]) ? parsed[kind] : [];
+    for (const raw of list) {
+      if (out[kind].length >= HD_DECLARED_MAX) break;
+      if (typeof raw !== 'string' || !raw || raw.length > 4096) continue;
+      try {
+        const url = new URL(raw);
+        if (!/^https?:$/.test(url.protocol)) continue;
+        out[kind].push(url.href);
+      } catch {
+        /* 非法地址不参与指纹，也不会被下载 */
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 页面声明的图标候选指纹。空声明与未知都返回空串：此时不能据此判断
+ * “图标地址变了”，只能交给周期复查或首页抓取兜底。
+ * @param {{icon: string[], touch: string[]}} parsed
+ */
+function hdDeclaredKey(parsed) {
+  const icon = parsed && Array.isArray(parsed.icon) ? parsed.icon : [];
+  const touch = parsed && Array.isArray(parsed.touch) ? parsed.touch : [];
+  if (!icon.length && !touch.length) return '';
+  return JSON.stringify({ icon, touch });
+}
+
+/**
+ * 去掉 URL 的 #片段，用于记录与比较页面地址。
+ * @param {string} raw
+ */
+function hdStripHash(raw) {
+  try {
+    const url = new URL(raw);
+    url.hash = '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 页面身份：同一 origin + pathname 视为同一页面（忽略查询串与 hash）。
+ * 用于判断访问的是否就是当初读取图标声明的那一页（通常是首页）。
+ * @param {string} raw
+ */
+function hdPageIdentity(raw) {
+  try {
+    const url = new URL(raw);
+    return url.origin + url.pathname;
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 把备份里的书签树写回书签栏。
  *
  * @param {any[]} nodes 备份里的纯数据树
@@ -549,7 +625,8 @@ function hdRecordUsable(value, time, now = Date.now()) {
 
 /**
  * 用户访问了某个已缓存图标的站点，现在是否该后台复查一次。
- * 成功缓存不按时间过期，只在访问时触发；仅复查失败后的冷静期内跳过。
+ * 成功缓存不按时间过期，只在访问时触发；这里只挡住复查失败后的短冷却。
+ * 成功的周期复查（7 天）由 refreshHdIconAfterVisit 按 checkedAt 判断。
  */
 function hdVisitRefreshAllowed(record, now = Date.now()) {
   if (!record || !(typeof record.value === 'string' && record.value)) return false;
@@ -561,17 +638,55 @@ function hdVisitRefreshAllowed(record, now = Date.now()) {
 }
 
 /**
- * 只负责联网抓取一个站点的图标，不读写缓存。同一 origin 同时只有一个请求。
- * @param {string} origin
- * @returns {Promise<string|null>}
+ * 按清晰度规则串行尝试候选图标，命中即停，返回选中的图与它的来源 URL。
+ * @param {string[]} candidates
+ * @returns {Promise<{dataUrl: string, url: string}|null>}
  */
-function fetchHdIconFromNetwork(origin) {
+async function pickBestHdIcon(candidates) {
+  // 串行试，命中即停。以前是 6 个并行抓，一个站点瞬间就是 6 条连接；
+  // 改成串行后绝大多数站点 1~2 次请求就结束。
+  //
+  // 关键取舍：只要拿到了 rel="icon" 这一档的可用图标（≥32px），就不再
+  // 去看 apple-touch-icon。后者经常是带文字的完整 logo —— 有的是整块
+  // 站名图片，有的直接放了一张 512px 的网页 banner（带 WEB 角标），
+  // 缩到书签栏 18px 完全认不出是什么。宁可 32px 略糊，也要形状正确：
+  // 用户认得的是浏览器标签页上那个图标，不是站点的主视觉图。
+  const unique = Array.from(new Set(candidates)).slice(0, HD_MAX_CANDIDATES + 2);
+  let best = null;
+  for (const url of unique) {
+    const image = await fetchImage(url).catch(() => null);
+    if (!image) continue;
+    if (image.size >= HD_MIN_SIZE) return { dataUrl: image.dataUrl, url }; // 够清晰，直接用它
+    if (image.size >= HD_ACCEPT_SIZE && (!best || image.size > best.size)) {
+      best = { dataUrl: image.dataUrl, url, size: image.size };
+      // 标签页图标已到手，且这是 rel=icon 档的最后机会 —— 后面全是
+      // apple-touch-icon / 兜底路径，直接用这张，不再往下试。
+      if (!isTouchCandidate(url)) return { dataUrl: image.dataUrl, url };
+    }
+  }
+  return best ? { dataUrl: best.dataUrl, url: best.url } : null;
+}
+
+/**
+ * 联网抓取一个站点的图标及来源元数据，不读写缓存。同一 origin 同时只有
+ * 一个首页抓取任务（冷抓取、手动刷新、访问复查的首页兜底共用）。
+ *
+ * 返回的元数据：
+ * - sourceUrl：实际选中的图标地址，下次按周复查同一 URL 的内容变化；
+ * - pageKey：读取声明时页面给出的候选指纹（空串表示没读到声明）；
+ * - pageUrl：读取声明的页面地址（通常为首页最终地址，跟随重定向）。
+ *
+ * @param {string} origin
+ * @returns {Promise<{value: string, sourceUrl: string, pageKey: string, pageUrl: string}|null>}
+ */
+function fetchHdIconDetailsFromNetwork(origin) {
   const running = hdInflight.get(origin);
   if (running) return running;
   hdStats.fetches += 1;
   const task = withHdSlot(async () => {
-    /** @type {string[]} */
-    const candidates = [];
+    let parsed = { icon: [], touch: [] };
+    let pageKey = '';
+    let pageUrl = origin + '/';
 
     // 1. 读首页，解析它自己声明的图标
     try {
@@ -586,9 +701,9 @@ function fetchHdIconFromNetwork(origin) {
         // 首页动辄近 1 MB，读完再截前 300 KB 纯属浪费，
         // 网络稍慢就会把 2.5 s 超时耗光，于是拿不到它声明的 144px 图标。
         const html = await readStreamHead(response, HD_HTML_BYTES);
-        const parsed = iconCandidatesFromHtml(html, response.url || origin + '/');
-        // 标签页图标优先，apple-touch-icon 只在前面都不够清晰时才用
-        candidates.push(...parsed.icon, ...parsed.touch);
+        pageUrl = hdStripHash(response.url || origin + '/') || origin + '/';
+        parsed = sanitizeDeclaredCandidates(iconCandidatesFromHtml(html, response.url || origin + '/'));
+        pageKey = hdDeclaredKey(parsed);
       }
     } catch {
       /* 首页取不到就只靠下面的兜底 */
@@ -596,40 +711,32 @@ function fetchHdIconFromNetwork(origin) {
 
     // 2. 常见的高清图标兜底路径。favicon.ico 放前面：
     //    它才是浏览器标签页实际用的图标，形状最接近用户预期。
-    candidates.push(
+    const candidates = [
+      ...parsed.icon,
+      ...parsed.touch,
       origin + '/favicon.ico',
       origin + '/apple-touch-icon.png',
       origin + '/apple-touch-icon-precomposed.png'
-    );
-
-    // 3. 串行试，命中即停。以前是 6 个并行抓，一个站点瞬间就是 6 条连接；
-    //    改成串行后绝大多数站点 1~2 次请求就结束。
-    //
-    //    关键取舍：只要拿到了 rel="icon" 这一档的可用图标（≥32px），就不再
-    //    去看 apple-touch-icon。后者经常是带文字的完整 logo —— 有的是整块
-    //    站名图片，有的直接放了一张 512px 的网页 banner（带 WEB 角标），
-    //    缩到书签栏 18px 完全认不出是什么。宁可 32px 略糊，也要形状正确：
-    //    用户认得的是浏览器标签页上那个图标，不是站点的主视觉图。
-    const unique = Array.from(new Set(candidates)).slice(0, HD_MAX_CANDIDATES + 2);
-    let best = null;
-    for (const url of unique) {
-      const image = await fetchImage(url).catch(() => null);
-      if (!image) continue;
-      if (image.size >= HD_MIN_SIZE) return image.dataUrl; // 够清晰，直接用它
-      if (image.size >= HD_ACCEPT_SIZE && (!best || image.size > best.size)) {
-        best = image;
-        // 标签页图标已到手，且这是 rel="icon" 档的最后机会 —— 后面全是
-        // apple-touch-icon / 兜底路径，直接用这张，不再往下试。
-        if (!isTouchCandidate(url)) return image.dataUrl;
-      }
-    }
-    return best ? best.dataUrl : null;
+    ];
+    const picked = await pickBestHdIcon(candidates);
+    if (!picked) return null;
+    return { value: picked.dataUrl, sourceUrl: picked.url, pageKey, pageUrl };
   }).finally(() => {
     // 只清理自己这一轮；期间若被 forget 后发起了新请求，不能误删新的。
     if (hdInflight.get(origin) === task) hdInflight.delete(origin);
   });
   hdInflight.set(origin, task);
   return task;
+}
+
+/**
+ * 只要 data URL 的兼容包装（诊断与测试使用）。
+ * @param {string} origin
+ * @returns {Promise<string|null>}
+ */
+async function fetchHdIconFromNetwork(origin) {
+  const details = await fetchHdIconDetailsFromNetwork(origin);
+  return details ? details.value : null;
 }
 
 /**
@@ -653,7 +760,10 @@ async function resolveHdIcon(pageUrl) {
     hdStats.memoryHits += 1;
     return cached.value;
   }
-  if (hdInflight.has(origin)) return hdInflight.get(origin);
+  if (hdInflight.has(origin)) {
+    const running = await hdInflight.get(origin);
+    return running ? running.value : null;
+  }
 
   // 内存里没有（多半是 Service Worker 刚被重启）：先查持久化缓存，
   // 命中就直接用，一个网络请求都不发。时间用原始写入时间，不能把旧图
@@ -665,16 +775,35 @@ async function resolveHdIcon(pageUrl) {
     return stored.value;
   }
   // await 期间别的书签可能已经把这个站点抓起来了，直接复用它的 Promise
-  if (hdInflight.has(origin)) return hdInflight.get(origin);
+  if (hdInflight.has(origin)) {
+    const running = await hdInflight.get(origin);
+    return running ? running.value : null;
+  }
 
-  const value = await fetchHdIconFromNetwork(origin);
+  const details = await fetchHdIconDetailsFromNetwork(origin);
+  const value = details ? details.value : null;
   const time = Date.now();
   evictMemoryIcons();
-  hdIconCache.set(origin, { value, time });
+  /** @type {{value: string|null, time: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}} */
+  const record = { value, time };
+  const stamp = { time };
+  if (value && details) {
+    // 冷抓取成功：记录选中的图标地址、读取声明的页面与候选指纹，
+    // 之后访问时才能判断“声明地址变了没有”以及按周复查同一 URL。
+    record.checkedAt = time;
+    record.sourceUrl = details.sourceUrl;
+    record.pageKey = details.pageKey;
+    record.pageUrl = details.pageUrl;
+    stamp.checkedAt = time;
+    stamp.sourceUrl = details.sourceUrl;
+    stamp.pageKey = details.pageKey;
+    stamp.pageUrl = details.pageUrl;
+  }
+  hdIconCache.set(origin, record);
   // 必须 await：MV3 里 sendResponse 之后 Service Worker 可能立刻被回收，
   // 之前的 fire-and-forget 写法会让写盘静默丢失 —— 这正是「重启浏览器后
   // 图标又全部重新抓一遍」的根因。
-  const outcome = await persistHdIcon(origin, value, { time }).catch(() => 'failed');
+  const outcome = await persistHdIcon(origin, value, stamp).catch(() => 'failed');
   if (outcome === 'ok') hdStats.persisted += 1;
   else if (outcome === 'too-large') hdStats.tooLarge += 1;
   else hdStats.persistFailed += 1;
@@ -683,14 +812,23 @@ async function resolveHdIcon(pageUrl) {
 
 /**
  * 用户实际打开某站点页面后的静默复查。只处理已缓存成功图标的 origin：
- * - 抓到不同图标：替换缓存与内存，推送给各页面就地换图；
- * - 抓到相同图标：界面与缓存都不变（若上次失败标记过冷静期，只把它清掉）；
- * - 抓取失败或得到空结果：旧图永久兜底，只记失败时间，冷静期内不再重复。
+ *
+ * 1. 内容脚本上报当前页面 DOM 声明的候选（icon + apple-touch-icon）：
+ *    - 与记录中的声明指纹不同、且访问的就是当初读取声明的页面（通常首页）：
+ *      立即按清晰度规则下载新候选；内容变了才替换并推送。
+ *    - 指纹相同：图标地址没变，纯命中，不联网。
+ * 2. 距上次成功确认（checkedAt，旧记录退回 time）满 HD_REVALIDATE_MS：
+ *    - 声明未变：只重新下载 sourceUrl 核对内容（不抓首页 HTML）。
+ *    - 页面没提供候选、访问的是子页面或旧记录缺元数据：回首页抓取兜底。
+ * 3. 抓取失败或空结果：保留旧图、原 time/checkedAt，只记 failedAt，
+ *    沿用 HD_VISIT_RETRY_MS 冷却；成功后清 failedAt 并刷新 checkedAt。
+ *
  * 没有任何定时器或到期扫描，未访问的站点不会被调用到这里。
  * @param {string} origin
+ * @param {{url?: string, candidates?: {icon?: string[], touch?: string[]}}} [visit]
  * @returns {Promise<{origin: string, dataUrl: string, changed: boolean, failed?: boolean}|null>}
  */
-async function refreshHdIconAfterVisit(origin) {
+async function refreshHdIconAfterVisit(origin, visit = {}) {
   let record = hdIconCache.get(origin);
   if (!record) {
     const stored = await readStoredHdRecord(origin);
@@ -702,44 +840,148 @@ async function refreshHdIconAfterVisit(origin) {
   const now = Date.now();
   if (!record || !hdVisitRefreshAllowed(record, now)) return null;
   // 已有抓取（冷缓存首次抓取或另一标签页的访问复查）在跑，不重复发请求。
-  if (hdInflight.has(origin)) return null;
+  if (hdInflight.has(origin) || hdRefreshing.has(origin)) return null;
 
   const oldValue = record.value;
   const oldTime = record.time;
-  const hadFailure = typeof record.failedAt === 'number';
-  let value = null;
+  const oldCheckedAt = typeof record.checkedAt === 'number' && Number.isFinite(record.checkedAt)
+    ? record.checkedAt
+    : oldTime;
+  const oldMeta = {
+    checkedAt: oldCheckedAt,
+    sourceUrl: typeof record.sourceUrl === 'string' ? record.sourceUrl : '',
+    pageKey: typeof record.pageKey === 'string' ? record.pageKey : '',
+    pageUrl: typeof record.pageUrl === 'string' ? record.pageUrl : ''
+  };
+  // 旧版本记录只有 value/time/failedAt；缺任一来源字段就先回首页抓一次补齐。
+  const hasMeta = Boolean(
+    oldMeta.sourceUrl && oldMeta.pageUrl &&
+    typeof record.pageKey === 'string' &&
+    typeof record.checkedAt === 'number' && Number.isFinite(record.checkedAt)
+  );
+
+  const visitUrl = typeof visit.url === 'string' ? hdStripHash(visit.url) : '';
+  const visitCandidates = sanitizeDeclaredCandidates(visit.candidates);
+  const visitKey = hdDeclaredKey(visitCandidates);
+  const samePage = Boolean(
+    visitUrl && oldMeta.pageUrl &&
+    hdPageIdentity(visitUrl) === hdPageIdentity(oldMeta.pageUrl)
+  );
+  const due = now - oldCheckedAt >= HD_REVALIDATE_MS;
+
+  /** @type {'none'|'candidates'|'revalidate'|'homepage'} */
+  let mode = 'none';
+  if (!hasMeta) {
+    mode = 'homepage';
+  } else if (visitKey && visitKey !== oldMeta.pageKey) {
+    // 只有回到当初读取声明的那一页（通常首页）才允许按新声明立即换图；
+    // 子页面常有自己的图标，不能让它改掉整个 origin 共用的书签图标。
+    if (samePage) mode = 'candidates';
+    else if (due) mode = 'homepage';
+  } else if (due) {
+    // 声明没变或页面没给出候选：前者只核对同一图标 URL，后者回首页兜底。
+    mode = visitKey ? 'revalidate' : 'homepage';
+  }
+  if (mode === 'none') return { origin, dataUrl: oldValue, changed: false };
+
+  hdRefreshing.add(origin);
   try {
-    value = await fetchHdIconFromNetwork(origin);
-  } catch {
-    value = null;
-  }
-  const done = Date.now();
+    /** @type {{dataUrl: string, sourceUrl: string}|null} */
+    let picked = null;
+    /** @type {{checkedAt?: number, sourceUrl: string, pageKey: string, pageUrl: string}|null} */
+    let nextMeta = null;
 
-  if (typeof value === 'string' && value) {
-    if (value === oldValue) {
-      // 图标没变：保留原记录。上一次若失败过，这次成功就把失败标记清掉。
-      hdIconCache.set(origin, { value: oldValue, time: oldTime });
-      if (hadFailure) {
-        await persistHdIcon(origin, oldValue, { time: oldTime }).catch(() => 'failed');
+    if (mode === 'candidates') {
+      hdStats.fetches += 1;
+      // 直接用页面已经声明的候选，不再抓首页 HTML。
+      const chosen = await withHdSlot(() =>
+        pickBestHdIcon([...visitCandidates.icon, ...visitCandidates.touch])
+      ).catch(() => null);
+      if (chosen) {
+        picked = { dataUrl: chosen.dataUrl, sourceUrl: chosen.url };
+        nextMeta = {
+          sourceUrl: chosen.url,
+          pageKey: visitKey,
+          pageUrl: visitUrl || oldMeta.pageUrl
+        };
       }
-      return { origin, dataUrl: oldValue, changed: false };
+    } else if (mode === 'revalidate') {
+      hdStats.fetches += 1;
+      // 地址没变：只下载这张图，核对服务器内容是否更新，省掉一次首页请求。
+      const image = await withHdSlot(() => fetchImage(oldMeta.sourceUrl).catch(() => null)).catch(() => null);
+      if (image && image.dataUrl) {
+        picked = { dataUrl: image.dataUrl, sourceUrl: oldMeta.sourceUrl };
+        nextMeta = {
+          sourceUrl: oldMeta.sourceUrl,
+          pageKey: oldMeta.pageKey,
+          pageUrl: oldMeta.pageUrl
+        };
+      } else {
+        // 旧地址失效（被删或换路径）：回首页重新发现候选与兜底路径。
+        const details = await fetchHdIconDetailsFromNetwork(origin).catch(() => null);
+        if (details) {
+          picked = { dataUrl: details.value, sourceUrl: details.sourceUrl };
+          nextMeta = { sourceUrl: details.sourceUrl, pageKey: details.pageKey, pageUrl: details.pageUrl };
+        }
+      }
+    } else if (mode === 'homepage') {
+      const details = await fetchHdIconDetailsFromNetwork(origin).catch(() => null);
+      if (details) {
+        picked = { dataUrl: details.value, sourceUrl: details.sourceUrl };
+        nextMeta = { sourceUrl: details.sourceUrl, pageKey: details.pageKey, pageUrl: details.pageUrl };
+      }
     }
-    // 图标变了：用新的替换，并取消任何失败冷静期。
-    evictMemoryIcons();
-    hdIconCache.set(origin, { value, time: done });
-    const outcome = await persistHdIcon(origin, value, { time: done }).catch(() => 'failed');
-    if (outcome === 'ok') hdStats.persisted += 1;
-    else if (outcome === 'too-large') hdStats.tooLarge += 1;
-    else hdStats.persistFailed += 1;
-    await broadcastHdIconUpdated(origin, value);
-    return { origin, dataUrl: value, changed: true };
-  }
 
-  // 复查失败：旧图是永久兜底，不能被 null 覆盖；保留原抓取时间，
-  // 只记录 failedAt，避免每次刷新页面都重试同一个失联站点。
-  hdIconCache.set(origin, { value: oldValue, time: oldTime, failedAt: done });
-  await persistHdIcon(origin, oldValue, { time: oldTime, failedAt: done }).catch(() => 'failed');
-  return { origin, dataUrl: oldValue, changed: false, failed: true };
+    const done = Date.now();
+    if (picked && nextMeta) {
+      const changed = picked.dataUrl !== oldValue;
+      if (changed) evictMemoryIcons();
+      // 成功确认（换图或同图）都刷新 checkedAt、清 failedAt；同图保留原 time，
+      // 不改图标数据、不广播，只把新的确认时间与来源元数据落盘。
+      const nextRecord = {
+        value: picked.dataUrl,
+        time: changed ? done : oldTime,
+        checkedAt: done,
+        sourceUrl: nextMeta.sourceUrl,
+        pageKey: nextMeta.pageKey,
+        pageUrl: nextMeta.pageUrl
+      };
+      hdIconCache.set(origin, nextRecord);
+      const outcome = await persistHdIcon(origin, nextRecord.value, {
+        time: nextRecord.time,
+        checkedAt: nextRecord.checkedAt,
+        sourceUrl: nextRecord.sourceUrl,
+        pageKey: nextRecord.pageKey,
+        pageUrl: nextRecord.pageUrl
+      }).catch(() => 'failed');
+      if (outcome === 'ok') hdStats.persisted += 1;
+      else if (outcome === 'too-large') hdStats.tooLarge += 1;
+      else hdStats.persistFailed += 1;
+      if (changed) await broadcastHdIconUpdated(origin, picked.dataUrl);
+      return { origin, dataUrl: picked.dataUrl, changed };
+    }
+
+    // 复查失败：旧图是永久兜底，不能被 null 覆盖；保留原抓取时间、确认时间
+    // 与来源元数据，只记录 failedAt，避免短时间内反复重试同一个失联站点。
+    /** @type {{value: string, time: number, failedAt: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}} */
+    const failedRecord = { value: oldValue, time: oldTime, failedAt: done };
+    const stamp = { time: oldTime, failedAt: done };
+    if (hasMeta) {
+      failedRecord.checkedAt = oldMeta.checkedAt;
+      failedRecord.sourceUrl = oldMeta.sourceUrl;
+      failedRecord.pageKey = oldMeta.pageKey;
+      failedRecord.pageUrl = oldMeta.pageUrl;
+      stamp.checkedAt = oldMeta.checkedAt;
+      stamp.sourceUrl = oldMeta.sourceUrl;
+      stamp.pageKey = oldMeta.pageKey;
+      stamp.pageUrl = oldMeta.pageUrl;
+    }
+    hdIconCache.set(origin, failedRecord);
+    await persistHdIcon(origin, oldValue, stamp).catch(() => 'failed');
+    return { origin, dataUrl: oldValue, changed: false, failed: true };
+  } finally {
+    hdRefreshing.delete(origin);
+  }
 }
 
 /**
@@ -836,21 +1078,45 @@ async function flushHdTouched() {
 function evictMemoryIcons() {
   if (hdIconCache.size < HD_CACHE_MAX) return;
   const entries = Array.from(hdIconCache.entries());
-  entries.sort((a, b) => a[1].time - b[1].time);
+  entries.sort((a, b) => (a[1].checkedAt || a[1].time) - (b[1].checkedAt || b[1].time));
   const dropCount = Math.ceil(entries.length / 2);
   for (let i = 0; i < dropCount; i++) hdIconCache.delete(entries[i][0]);
 }
 
 /**
+ * 把记录里的可选字段（失败时间、确认时间、来源元数据）原样复制到目标对象。
+ * 字段缺失或类型不对就不写，保证旧版本只有 value/time 的记录也能读取。
+ * @template {{failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}} T
+ * @param {any} source
+ * @param {T} target
+ * @returns {T}
+ */
+function copyHdOptionalFields(source, target) {
+  if (!source || typeof source !== 'object') return target;
+  if (typeof source.failedAt === 'number' && Number.isFinite(source.failedAt)) {
+    target.failedAt = source.failedAt;
+  }
+  if (typeof source.checkedAt === 'number' && Number.isFinite(source.checkedAt)) {
+    target.checkedAt = source.checkedAt;
+  }
+  if (typeof source.sourceUrl === 'string' && source.sourceUrl) {
+    target.sourceUrl = source.sourceUrl;
+  }
+  if (typeof source.pageKey === 'string') {
+    target.pageKey = source.pageKey;
+  }
+  if (typeof source.pageUrl === 'string' && source.pageUrl) {
+    target.pageUrl = source.pageUrl;
+  }
+  return target;
+}
+
+/**
  * 持久化记录转成内存缓存的形状。
- * @param {{value: string|null, time: number, failedAt?: number}} record
+ * @param {{value: string|null, time: number, failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}} record
  */
 function recordToMemory(record) {
-  const mem = { value: record.value, time: record.time };
-  if (typeof record.failedAt === 'number' && Number.isFinite(record.failedAt)) {
-    mem.failedAt = record.failedAt;
-  }
-  return mem;
+  return copyHdOptionalFields(record, { value: record.value, time: record.time });
 }
 
 /**
@@ -858,7 +1124,7 @@ function recordToMemory(record) {
  * value 为字符串是成功图标（永久有效）；value 为 null 是失败记录
  * （只保留 HD_TTL_FAIL，过期后重试）。
  * @param {string} origin
- * @returns {Promise<{value: string|null, time: number, failedAt?: number}|undefined>}
+ * @returns {Promise<{value: string|null, time: number, failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}|undefined>}
  */
 async function readStoredHdRecord(origin) {
   const key = HD_STORE_PREFIX + origin;
@@ -874,11 +1140,7 @@ async function readStoredHdRecord(origin) {
     if (!hdRecordUsable(value, entry.time)) return undefined;
     // 命中即算「近期用过」，攒批刷新淘汰顺序（见 markHdTouched）
     markHdTouched(origin);
-    const record = { value, time: entry.time };
-    if (typeof entry.failedAt === 'number' && Number.isFinite(entry.failedAt)) {
-      record.failedAt = entry.failedAt;
-    }
-    return record;
+    return copyHdOptionalFields(entry, { value, time: entry.time });
   } catch {
     return undefined;
   }
@@ -980,10 +1242,11 @@ async function shrinkDataUrl(dataUrl, maxLen) {
  * 写入持久化缓存，并维护索引、淘汰超额条目。
  * @param {string} origin
  * @param {string|null} value
- * @param {{time?: number, failedAt?: number}} [stamp]
+ * @param {{time?: number, failedAt?: number, checkedAt?: number, sourceUrl?: string, pageKey?: string, pageUrl?: string}} [stamp]
  *   time = 图标成功抓取（或首次失败）的时间；访问复查失败保留旧图时要传原始
  *   time，不能改成现在。failedAt = 最近一次访问复查失败的时间，仅在失败后
- *   写入，复查成功即清除。
+ *   写入，复查成功即清除。checkedAt = 最近一次成功联网确认的时间（同图复查
+ *   也刷新）。sourceUrl/pageKey/pageUrl = 访问复查用的图标来源与声明元数据。
  * @returns {Promise<'ok'|'skip'|'too-large'|'failed'>}
  */
 async function persistHdIcon(origin, value, stamp = {}) {
@@ -1004,6 +1267,18 @@ async function persistHdIcon(origin, value, stamp = {}) {
   const record = { value, time, ver: HD_CACHE_VER };
   if (typeof stamp.failedAt === 'number' && Number.isFinite(stamp.failedAt)) {
     record.failedAt = stamp.failedAt;
+  }
+  if (typeof stamp.checkedAt === 'number' && Number.isFinite(stamp.checkedAt)) {
+    record.checkedAt = stamp.checkedAt;
+  }
+  if (typeof stamp.sourceUrl === 'string' && stamp.sourceUrl) {
+    record.sourceUrl = stamp.sourceUrl;
+  }
+  if (typeof stamp.pageKey === 'string') {
+    record.pageKey = stamp.pageKey;
+  }
+  if (typeof stamp.pageUrl === 'string' && stamp.pageUrl) {
+    record.pageUrl = stamp.pageUrl;
   }
   const key = HD_STORE_PREFIX + origin;
   try {
@@ -1868,8 +2143,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  /* 访问触发更新：内容脚本在每个页面启动后报告当前网址。只处理已有成功
-   * 图标的 origin：抓到不同图标才替换并推送；同图或失败都保留原图。
+  /* 访问触发更新：内容脚本在页面 DOM 就绪后报告当前网址与页面声明的图标
+   * 候选。只处理已有成功图标的 origin：声明地址变了（同一页面）立即下载
+   * 新图比较；没变时按 checkedAt 每 7 天复查一次；抓到不同图标才替换并推送。
    * 不访问就不会走到这里，因此未访问站点的图标不会变。 */
   if (message.type === 'ibb:refresh-icon-on-visit') {
     let origin = '';
@@ -1883,7 +2159,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, changed: false, skipped: true });
       return;
     }
-    refreshHdIconAfterVisit(origin)
+    const visit = {
+      url: typeof message.url === 'string' ? message.url : '',
+      candidates: sanitizeDeclaredCandidates(message.candidates)
+    };
+    refreshHdIconAfterVisit(origin, visit)
       .then((result) => sendResponse({
         ok: true,
         origin,
@@ -1975,7 +2255,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (value) icons[origin] = value;
             else missing.push(origin);
             evictMemoryIcons();
-            hdIconCache.set(origin, recordToMemory({ value, time: entry.time, failedAt: entry.failedAt }));
+            hdIconCache.set(origin, recordToMemory({ ...entry, value, time: entry.time }));
             hdStats.storeHits += 1;
           }
         }

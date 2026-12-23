@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "图标书签栏",
-  "version": "1.29.32",
+  "version": "1.29.33",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzlZ06Urvb5+5a/v4uelwrqIrK79a1nfRPHglS883Jqed7U59kmfVSBxYqK+SHon7/nyg67QczN8Wt45QNbjp3w19ZRTaJijOyIppC4q7H4iCBaqu+xK+jZRrDuMdo0pbzENluS8H8ZsnDBpr43oaDWPNBmxTODOiwB5wXNzcAiJ/HIhHhyixRDtHF0xl4JRvqHeOOLZx2HoSmQc/S9yURUiyRk0CGybUHk8noSCHRARol0pvNcdj+HucvMyLA4yQJFnnRZX4/6jcxVdID0ZzV7riLOTAHt7ScuZ/oHnKPH24+ibps1EPA2q3MFL3ESe5b7QaHuc1as04253HmIhY4wIDAQAB",
   "description": "书签栏只显示网站图标，鼠标悬停显示名称与网址；文件夹保留文字，悬停自动展开、点击也可展开。",
   "minimum_chrome_version": "102",
