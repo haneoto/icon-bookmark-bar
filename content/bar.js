@@ -404,6 +404,17 @@
   } catch {
     /* 扩展上下文失效时忽略 */
   }
+  // 后台在访问站点后抓到了不同的图标：就地把书签栏、溢出菜单与已展开菜单换图。
+  // 与缩放的监听一样放在模块顶层注册，避免 boot 尚未完成时漏掉消息。
+  try {
+    chrome.runtime.onMessage.addListener((message) => {
+      if (!message || message.type !== 'ibb:hd-icon-updated') return false;
+      applyUpdatedHdIcon(message.origin, message.dataUrl);
+      return false;
+    });
+  } catch {
+    /* 扩展上下文失效时忽略 */
+  }
 
   /**
    * 扩展重新加载后，后台会把新脚本重新注入本页面。此时本实例手里的
@@ -606,9 +617,8 @@
   // 与后台 background.js 的 HD_CACHE_VER 保持一致：旧结构缓存直接忽略，
   // 否则改进了图标挑选逻辑后，旧错误图标还会被直读命中继续显示。
   const HD_CACHE_VER = 2;
-  const HD_TTL_OK_MS = 7 * 24 * 60 * 60 * 1000;
-  // 与后台保持一致：失败记录只保留 30 分钟。用户访问过站点后 Chrome 图标库
-  // 就有图标了，太长的失败缓存会把新图标挡住（首字母块永远不更新）。
+  // 与后台保持一致：成功图标永久有效、没有时间 TTL；只有失败记录保留 30 分钟。
+  // 用户访问过站点后 Chrome 图标库就有图标了，太长的失败缓存会把新图标挡住。
   const HD_TTL_FAIL_MS = 30 * 60 * 1000;
 
   /* 本页面内已经排过补抓队的 origin。refresh() 会被多次调用，
@@ -732,11 +742,13 @@
       const entry = data[HD_STORE_PREFIX + origin];
       if (!entry || typeof entry.time !== 'number') continue;
       if (entry.ver !== HD_CACHE_VER) continue; // 旧结构缓存，交给后台重抓
-      const value = typeof entry.value === 'string' ? entry.value : null;
-      const ttl = value ? HD_TTL_OK_MS : HD_TTL_FAIL_MS;
-      if (now - entry.time >= ttl) continue;
-      if (value) HD_READY.set(origin, value);
-      else HD_MISSING.add(origin);
+      const value = typeof entry.value === 'string' && entry.value ? entry.value : null;
+      if (value) {
+        // 成功的图标永久可用，不管缓存多久都直接显示；是否更新只由访问触发。
+        HD_READY.set(origin, value);
+      } else if (now - entry.time < HD_TTL_FAIL_MS) {
+        HD_MISSING.add(origin);
+      }
     }
     diag.warm = {
       mode: 'direct-ok',
@@ -748,6 +760,32 @@
       at: Date.now()
     };
     return true;
+  }
+
+  /**
+   * 告诉后台「用户刚打开了这个页面」，由后台复查该站点已缓存图标的更新。
+   * 只在真实页面加载时调用；不阻塞渲染，也不主动改界面：
+   * 后台抓到不同图标才推送 ibb:hd-icon-updated，同图或失败则什么都不变。
+   */
+  function notifyIconVisit() {
+    let url = '';
+    try {
+      url = String(location.href || '');
+    } catch {
+      return;
+    }
+    if (!/^https?:\/\//i.test(url)) return;
+    try {
+      chrome.runtime.sendMessage({ type: 'ibb:refresh-icon-on-visit', url }, (response) => {
+        void chrome.runtime.lastError;
+        // 正常路径由后台广播就地换图；这里用本次应答再兜底应用一次，幂等。
+        if (response && response.ok && response.changed && response.dataUrl) {
+          applyUpdatedHdIcon(response.origin, response.dataUrl);
+        }
+      });
+    } catch {
+      /* 扩展上下文失效时忽略，不影响页面 */
+    }
   }
 
   /**
@@ -2339,6 +2377,36 @@
   }
 
   /**
+   * 后台在访问站点后确认图标有更新：同步本页的图标表，并把书签栏、溢出菜单
+   * 与已展开的文件夹菜单里该站点的旧图就地换成新图。没有显示的页面只更新
+   * 内存表，下次渲染直接命中新图。重复调用结果相同。
+   * @param {string} origin
+   * @param {string} dataUrl
+   */
+  function applyUpdatedHdIcon(origin, dataUrl) {
+    if (typeof origin !== 'string' || !origin) return;
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
+    HD_READY.set(origin, dataUrl);
+    HD_MISSING.delete(origin);
+    HD_CACHE.set(origin, Promise.resolve(dataUrl));
+    const roots = [];
+    if (state.bar) roots.push(state.bar);
+    for (const entry of state.menus) if (entry && entry.el) roots.push(entry.el);
+    for (const root of roots) {
+      // 仍在上游的占位块（首帧尚未贴图）直接换成新图
+      paintReadyIcons(root);
+      for (const img of root.querySelectorAll('img.fav')) {
+        if (!img.isConnected) continue;
+        if (originOf(img.dataset.ibbUrl || '') !== origin) continue;
+        if (img.dataset.ibbLocal === 'true') continue;
+        img.dataset.hdRequested = 'true';
+        delete img.dataset.ibbFallback;
+        if (img.src !== dataUrl) img.src = dataUrl;
+      }
+    }
+  }
+
+  /**
    * 把 HD_READY 里已有的高清图贴到网格内尚未升级的图标上。
    * @param {HTMLElement} grid
    */
@@ -2374,8 +2442,8 @@
   /**
    * 强制重抓某个站点的图标并就地更新所有引用它的图标元素。
    *
-   * 站点换图标后，缓存（成功 7 天）里仍是旧图，而扩展不监听浏览行为，
-   * 不会自己发现 —— 所以提供这个手动入口：清掉该 origin 的缓存、重抓一次，
+   * 扩展只在实际访问站点时后台复查图标；若想立刻强制更新，提供这个手动入口：
+   * 清掉该 origin 的缓存、重抓一次，
    * 再把页面上所有指向该站点的 <img>/占位块换成新图。
    * @param {string} url
    */
@@ -3599,8 +3667,8 @@
       addRow('修改书签', '✎', () => {
         editBookmark(node).catch(() => {});
       });
-      // 站点换图标后缓存里仍是旧图（成功结果缓存 7 天），且扩展不监听
-      // 浏览行为、不会自己发现，所以给一个手动重抓入口。
+      // 成功图标永久保留，只在访问站点时后台复查有无变化；这里保留一个随时
+      // 强制重抓的手动入口。
       addRow('刷新图标', '⟳', () => {
         if (isLocalPath(node.url)) return;
         refreshBookmarkIcon(node.url).catch(() => {});
@@ -5188,6 +5256,9 @@
       }
       await refresh(true);
       bindGlobalEvents();
+      // 当前页面已正常渲染：借这次真实访问让后台复查本站点已缓存图标是否有更新。
+      // 非 http(s) 页面、未缓存图标的站点由 notifyIconVisit / 后台过滤掉。
+      notifyIconVisit();
       // 只有确实没有记录到失败时，才清掉残留的错误条
       if (!diag.errors.length) {
         removeErrorStrip();

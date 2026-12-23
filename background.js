@@ -15,11 +15,19 @@ const FAVICON_CACHE_MAX = 800;
 /** @type {Map<string, {value: string|null, time: number}>} */
 const faviconCache = new Map();
 
-/* 高清图标缓存：按站点来源（origin）缓存，同一站点多个书签共用。 */
-const HD_TTL_OK = 7 * 24 * 60 * 60 * 1000;
+/* 高清图标缓存：按站点来源（origin）缓存，同一站点多个书签共用。
+ *
+ * 成功抓到的图标永久保留，没有时间 TTL：不访问的站点不会自己变。只有用户
+ * 实际打开该站点的页面时，才顺便在后台复查一次，抓到不同的图标就替换；
+ * 相同或抓取失败都继续用原图。用户也可随时右键「刷新图标」强制重抓。
+ * 只有手动刷新 / 清空、缓存结构版本变化，或站点数超过 HD_STORE_LIMIT
+ * 被淘汰时，旧图标才会真正移除。 */
+// 访问复查失败（站点临时不可达、超时等）后的冷静期：保留旧图，期间再访问
+// 同一站点也不重复联网；过了这段时间，下次访问才再试。
+const HD_VISIT_RETRY_MS = 30 * 60 * 1000;
 // 「这个站点没有可用高清图标」也要记住，否则每次重启都白抓一遍。
 // 但**不能记太久**：用户访问过站点后，Chrome 自己的图标库里就有图标了，
-// 3 天的失败记录会把这段时间全挡住 —— 表现就是「首字母块永远不更新」。
+// 太长的失败记录会把这段时间全挡住 —— 表现就是「首字母块永远不更新」。
 // 30 分钟足够避免同一批书签反复重抓，又不至于把新图标挡住。
 const HD_TTL_FAIL = 30 * 60 * 1000;
 // 内存缓存条数。与 HD_STORE_LIMIT 保持同一量级，否则持久化能存 2000 个、
@@ -48,7 +56,7 @@ const HD_STORE_INDEX = 'hd:__index__';
 const TREE_STORE_KEY = 'ibb:tree-cache';
 const TREE_STORE_VER = 1;
 /* 缓存结构版本：改了图标挑选逻辑（比如 v1.28.2 起排除 mask-icon）就加一，
- * 旧条目读取时按「无缓存」处理，自动重抓覆盖，不会让旧错误图标钉 7 天。 */
+ * 旧条目读取时按「无缓存」处理，自动重抓覆盖，不会让旧错误图标一直沿用。 */
 const HD_CACHE_VER = 2;
 // 声明了 unlimitedStorage，配额不再是硬约束；单条上限放宽到 160KB，
 // 这样 100KB 级别的大图标也能落盘，不会每次重启重抓。
@@ -74,7 +82,7 @@ const hdStats = {
   tooLarge: 0
 };
 
-/** @type {Map<string, {value: string|null, time: number}>} */
+/** @type {Map<string, {value: string|null, time: number, failedAt?: number}>} */
 const hdIconCache = new Map();
 /** @type {Map<string, Promise<string|null>>} */
 const hdInflight = new Map();
@@ -428,23 +436,25 @@ async function restoreBookmarks(nodes, replace) {
   let removedBookmarks = 0;
   let removedFolders = 0;
 
-  if (replace) {
-    const existing = await chrome.bookmarks.getChildren(barId);
-    for (const child of existing) {
-      const counts = await countSubtree(child);
-      try {
-        await chrome.bookmarks.removeTree(child.id);
-        removedBookmarks += counts.bookmarks;
-        removedFolders += counts.folders;
-      } catch {
-        /* 单条删不掉就跳过 */
-      }
-    }
-  }
-
-  // 导入期间静音变更广播，避免上千条书签触发上千次广播把通道拖垮
+  // 导入期间静音变更广播，避免上千条书签触发上千次广播把通道拖垮。
+  // 从「清空旧书签」的第一步就要开始静音：中间删除若触发广播与缓存回收，
+  // 会把马上要恢复的旧站点图标先清掉，也会让页面在导入中途闪一次空栏。
   importInFlight += 1;
   try {
+    if (replace) {
+      const existing = await chrome.bookmarks.getChildren(barId);
+      for (const child of existing) {
+        const counts = await countSubtree(child);
+        try {
+          await chrome.bookmarks.removeTree(child.id);
+          removedBookmarks += counts.bookmarks;
+          removedFolders += counts.folders;
+        } catch {
+          /* 单条删不掉就跳过 */
+        }
+      }
+    }
+
     const walk = async (list, parentId) => {
       for (const item of list || []) {
         if (!item || typeof item !== 'object') continue;
@@ -526,41 +536,38 @@ function isTouchCandidate(url) {
 }
 
 /**
- * 为一个站点找出最清晰可用的图标，结果转成 data URL。
- * @param {string} pageUrl
+ * 一条缓存记录现在还能不能拿来显示。
+ * 成功的图标（非空字符串）永不作废；只有「抓过但没图标」的失败记录会过期。
+ * @param {string|null} value
+ * @param {number} time
+ * @param {number} [now]
+ */
+function hdRecordUsable(value, time, now = Date.now()) {
+  if (typeof value === 'string' && value) return true;
+  return typeof time === 'number' && Number.isFinite(time) && now - time < HD_TTL_FAIL;
+}
+
+/**
+ * 用户访问了某个已缓存图标的站点，现在是否该后台复查一次。
+ * 成功缓存不按时间过期，只在访问时触发；仅复查失败后的冷静期内跳过。
+ */
+function hdVisitRefreshAllowed(record, now = Date.now()) {
+  if (!record || !(typeof record.value === 'string' && record.value)) return false;
+  if (typeof record.time !== 'number' || !Number.isFinite(record.time)) return false;
+  const failedAt = typeof record.failedAt === 'number' && Number.isFinite(record.failedAt)
+    ? record.failedAt
+    : 0;
+  return now - failedAt >= HD_VISIT_RETRY_MS;
+}
+
+/**
+ * 只负责联网抓取一个站点的图标，不读写缓存。同一 origin 同时只有一个请求。
+ * @param {string} origin
  * @returns {Promise<string|null>}
  */
-async function resolveHdIcon(pageUrl) {
-  let origin;
-  try {
-    const parsed = new URL(pageUrl);
-    if (!/^https?:$/.test(parsed.protocol)) return null;
-    origin = parsed.origin;
-  } catch {
-    return null;
-  }
-
-  const cached = hdIconCache.get(origin);
-  if (cached) {
-    const ttl = cached.value ? HD_TTL_OK : HD_TTL_FAIL;
-    if (Date.now() - cached.time < ttl) {
-      hdStats.memoryHits += 1;
-      return cached.value;
-    }
-  }
-  if (hdInflight.has(origin)) return hdInflight.get(origin);
-
-  // 内存里没有（多半是 Service Worker 刚被重启）：先查持久化缓存，
-  // 命中就直接用，一个网络请求都不发。
-  const stored = await readStoredHdIcon(origin);
-  if (stored !== undefined) {
-    hdIconCache.set(origin, { value: stored, time: Date.now() });
-    hdStats.storeHits += 1;
-    return stored;
-  }
-  // await 期间别的书签可能已经把这个站点抓起来了，直接复用它的 Promise
-  if (hdInflight.has(origin)) return hdInflight.get(origin);
-
+function fetchHdIconFromNetwork(origin) {
+  const running = hdInflight.get(origin);
+  if (running) return running;
   hdStats.fetches += 1;
   const task = withHdSlot(async () => {
     /** @type {string[]} */
@@ -617,26 +624,122 @@ async function resolveHdIcon(pageUrl) {
       }
     }
     return best ? best.dataUrl : null;
+  }).finally(() => {
+    // 只清理自己这一轮；期间若被 forget 后发起了新请求，不能误删新的。
+    if (hdInflight.get(origin) === task) hdInflight.delete(origin);
   });
-
   hdInflight.set(origin, task);
-  let value = null;
+  return task;
+}
+
+/**
+ * 为一个站点找出最清晰可用的图标，结果转成 data URL。
+ * 缓存命中（包括很久以前抓的）立即返回；真正没有可用记录的站点才走网络。
+ * @param {string} pageUrl
+ * @returns {Promise<string|null>}
+ */
+async function resolveHdIcon(pageUrl) {
+  let origin;
   try {
-    value = await task;
-  } finally {
-    hdInflight.delete(origin);
+    const parsed = new URL(pageUrl);
+    if (!/^https?:$/.test(parsed.protocol)) return null;
+    origin = parsed.origin;
+  } catch {
+    return null;
   }
 
+  const cached = hdIconCache.get(origin);
+  if (cached && hdRecordUsable(cached.value, cached.time)) {
+    hdStats.memoryHits += 1;
+    return cached.value;
+  }
+  if (hdInflight.has(origin)) return hdInflight.get(origin);
+
+  // 内存里没有（多半是 Service Worker 刚被重启）：先查持久化缓存，
+  // 命中就直接用，一个网络请求都不发。时间用原始写入时间，不能把旧图
+  // 伪装成刚抓的。
+  const stored = await readStoredHdRecord(origin);
+  if (stored) {
+    hdIconCache.set(origin, recordToMemory(stored));
+    hdStats.storeHits += 1;
+    return stored.value;
+  }
+  // await 期间别的书签可能已经把这个站点抓起来了，直接复用它的 Promise
+  if (hdInflight.has(origin)) return hdInflight.get(origin);
+
+  const value = await fetchHdIconFromNetwork(origin);
+  const time = Date.now();
   evictMemoryIcons();
-  hdIconCache.set(origin, { value, time: Date.now() });
+  hdIconCache.set(origin, { value, time });
   // 必须 await：MV3 里 sendResponse 之后 Service Worker 可能立刻被回收，
   // 之前的 fire-and-forget 写法会让写盘静默丢失 —— 这正是「重启浏览器后
   // 图标又全部重新抓一遍」的根因。
-  const outcome = await persistHdIcon(origin, value).catch(() => 'failed');
+  const outcome = await persistHdIcon(origin, value, { time }).catch(() => 'failed');
   if (outcome === 'ok') hdStats.persisted += 1;
   else if (outcome === 'too-large') hdStats.tooLarge += 1;
   else hdStats.persistFailed += 1;
   return value;
+}
+
+/**
+ * 用户实际打开某站点页面后的静默复查。只处理已缓存成功图标的 origin：
+ * - 抓到不同图标：替换缓存与内存，推送给各页面就地换图；
+ * - 抓到相同图标：界面与缓存都不变（若上次失败标记过冷静期，只把它清掉）；
+ * - 抓取失败或得到空结果：旧图永久兜底，只记失败时间，冷静期内不再重复。
+ * 没有任何定时器或到期扫描，未访问的站点不会被调用到这里。
+ * @param {string} origin
+ * @returns {Promise<{origin: string, dataUrl: string, changed: boolean, failed?: boolean}|null>}
+ */
+async function refreshHdIconAfterVisit(origin) {
+  let record = hdIconCache.get(origin);
+  if (!record) {
+    const stored = await readStoredHdRecord(origin);
+    if (stored) {
+      record = recordToMemory(stored);
+      hdIconCache.set(origin, record);
+    }
+  }
+  const now = Date.now();
+  if (!record || !hdVisitRefreshAllowed(record, now)) return null;
+  // 已有抓取（冷缓存首次抓取或另一标签页的访问复查）在跑，不重复发请求。
+  if (hdInflight.has(origin)) return null;
+
+  const oldValue = record.value;
+  const oldTime = record.time;
+  const hadFailure = typeof record.failedAt === 'number';
+  let value = null;
+  try {
+    value = await fetchHdIconFromNetwork(origin);
+  } catch {
+    value = null;
+  }
+  const done = Date.now();
+
+  if (typeof value === 'string' && value) {
+    if (value === oldValue) {
+      // 图标没变：保留原记录。上一次若失败过，这次成功就把失败标记清掉。
+      hdIconCache.set(origin, { value: oldValue, time: oldTime });
+      if (hadFailure) {
+        await persistHdIcon(origin, oldValue, { time: oldTime }).catch(() => 'failed');
+      }
+      return { origin, dataUrl: oldValue, changed: false };
+    }
+    // 图标变了：用新的替换，并取消任何失败冷静期。
+    evictMemoryIcons();
+    hdIconCache.set(origin, { value, time: done });
+    const outcome = await persistHdIcon(origin, value, { time: done }).catch(() => 'failed');
+    if (outcome === 'ok') hdStats.persisted += 1;
+    else if (outcome === 'too-large') hdStats.tooLarge += 1;
+    else hdStats.persistFailed += 1;
+    await broadcastHdIconUpdated(origin, value);
+    return { origin, dataUrl: value, changed: true };
+  }
+
+  // 复查失败：旧图是永久兜底，不能被 null 覆盖；保留原抓取时间，
+  // 只记录 failedAt，避免每次刷新页面都重试同一个失联站点。
+  hdIconCache.set(origin, { value: oldValue, time: oldTime, failedAt: done });
+  await persistHdIcon(origin, oldValue, { time: oldTime, failedAt: done }).catch(() => 'failed');
+  return { origin, dataUrl: oldValue, changed: false, failed: true };
 }
 
 /**
@@ -739,12 +842,25 @@ function evictMemoryIcons() {
 }
 
 /**
- * 查持久化缓存。返回 undefined 表示「确实没有」，null 表示「抓过但失败了」，
- * 两者要区分开：失败的结果有较短的 TTL，避免永远不再重试。
- * @param {string} origin
- * @returns {Promise<string|null|undefined>}
+ * 持久化记录转成内存缓存的形状。
+ * @param {{value: string|null, time: number, failedAt?: number}} record
  */
-async function readStoredHdIcon(origin) {
+function recordToMemory(record) {
+  const mem = { value: record.value, time: record.time };
+  if (typeof record.failedAt === 'number' && Number.isFinite(record.failedAt)) {
+    mem.failedAt = record.failedAt;
+  }
+  return mem;
+}
+
+/**
+ * 查持久化缓存。返回 undefined 表示「没有可用记录」，否则返回原始记录：
+ * value 为字符串是成功图标（永久有效）；value 为 null 是失败记录
+ * （只保留 HD_TTL_FAIL，过期后重试）。
+ * @param {string} origin
+ * @returns {Promise<{value: string|null, time: number, failedAt?: number}|undefined>}
+ */
+async function readStoredHdRecord(origin) {
   const key = HD_STORE_PREFIX + origin;
   try {
     const data = await chrome.storage.local.get(key);
@@ -754,15 +870,28 @@ async function readStoredHdIcon(origin) {
     // 早期版本写入的条目根本没有 ver 字段，但 value 格式与现在完全一致
     // （都是 data URL），一律作废会白白丢掉一批可用图标。
     if (entry.ver != null && entry.ver !== HD_CACHE_VER) return undefined;
-    const value = typeof entry.value === 'string' ? entry.value : null;
-    const ttl = value ? HD_TTL_OK : HD_TTL_FAIL;
-    if (Date.now() - entry.time >= ttl) return undefined;
+    const value = typeof entry.value === 'string' && entry.value ? entry.value : null;
+    if (!hdRecordUsable(value, entry.time)) return undefined;
     // 命中即算「近期用过」，攒批刷新淘汰顺序（见 markHdTouched）
     markHdTouched(origin);
-    return value;
+    const record = { value, time: entry.time };
+    if (typeof entry.failedAt === 'number' && Number.isFinite(entry.failedAt)) {
+      record.failedAt = entry.failedAt;
+    }
+    return record;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 只要值的旧接口，保留给诊断探针使用。
+ * @param {string} origin
+ * @returns {Promise<string|null|undefined>}
+ */
+async function readStoredHdIcon(origin) {
+  const record = await readStoredHdRecord(origin);
+  return record ? record.value : undefined;
 }
 
 /**
@@ -851,12 +980,16 @@ async function shrinkDataUrl(dataUrl, maxLen) {
  * 写入持久化缓存，并维护索引、淘汰超额条目。
  * @param {string} origin
  * @param {string|null} value
+ * @param {{time?: number, failedAt?: number}} [stamp]
+ *   time = 图标成功抓取（或首次失败）的时间；访问复查失败保留旧图时要传原始
+ *   time，不能改成现在。failedAt = 最近一次访问复查失败的时间，仅在失败后
+ *   写入，复查成功即清除。
  * @returns {Promise<'ok'|'skip'|'too-large'|'failed'>}
  */
-async function persistHdIcon(origin, value) {
+async function persistHdIcon(origin, value, stamp = {}) {
   // 失败结果也要落盘（value 记成 null），否则「这个站点没图标」这件事
   // 每次重启都会被忘掉，于是每次都要重新抓一遍首页 + 几张图。
-  // 靠 HD_TTL_FAIL（3 天）兜底过期，不会永久钉死。
+  // 靠 HD_TTL_FAIL（30 分钟）兜底过期，不会永久钉死。
   if (typeof value !== 'string' && value !== null) return 'skip';
   // 超大图标不再直接丢弃：先尝试压缩到上限内再存。
   // 丢弃的后果是「这个站点每次重启都要重抓」，用户会看到图标先变占位再出现。
@@ -866,10 +999,16 @@ async function persistHdIcon(origin, value) {
     value = shrunk;
   }
 
+  const now = Date.now();
+  const time = typeof stamp.time === 'number' && Number.isFinite(stamp.time) ? stamp.time : now;
+  const record = { value, time, ver: HD_CACHE_VER };
+  if (typeof stamp.failedAt === 'number' && Number.isFinite(stamp.failedAt)) {
+    record.failedAt = stamp.failedAt;
+  }
   const key = HD_STORE_PREFIX + origin;
   try {
     const index = { ...(await loadHdIndex()) };
-    index[origin] = Date.now();
+    index[origin] = now;
 
     const origins = Object.keys(index);
     if (origins.length > HD_STORE_LIMIT) {
@@ -886,7 +1025,7 @@ async function persistHdIcon(origin, value) {
     }
 
     try {
-      await chrome.storage.local.set({ [key]: { value, time: Date.now(), ver: HD_CACHE_VER } });
+      await chrome.storage.local.set({ [key]: record });
       hdIndexPromise = Promise.resolve(index);
       await chrome.storage.local.set({ [HD_STORE_INDEX]: index });
       return 'ok';
@@ -924,6 +1063,107 @@ async function dropStoredHdIcon(origin) {
   } catch {
     /* 忽略 */
   }
+}
+
+/**
+ * 递归收集书签树里所有 http(s) 书签的 origin（与图标缓存的键一致）。
+ * @param {any[]} nodes
+ * @param {Set<string>} [out]
+ * @returns {Set<string>}
+ */
+function collectHttpOrigins(nodes, out = new Set()) {
+  for (const node of nodes || []) {
+    if (!node) continue;
+    if (typeof node.url === 'string') {
+      try {
+        const parsed = new URL(node.url);
+        if (/^https?:$/.test(parsed.protocol)) out.add(parsed.origin);
+      } catch {
+        /* 非法网址没有可缓存的 origin */
+      }
+    } else if (Array.isArray(node.children)) {
+      collectHttpOrigins(node.children, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * 删除书签 / 移出书签栏后的缓存回收：只保留当前书签栏里仍有书签引用的
+ * origin。同一站点只要还有任意一个书签（含文件夹深层）在用，它的图标缓存
+ * 就会保留；彻底没有任何引用时才删除对应 hd:<origin> 并同步索引。
+ *
+ * 直接读一次 storage 全量而不是只看索引：历史上因旧版本删除书签残留的
+ * 孤儿条目、以及索引里缺失/悬空的记录也会在这轮一并修正。
+ * 只在 onRemoved / onMoved 后由 broadcastChange 调用，导入期间推迟到结束。
+ * @returns {Promise<{removed: number, removedKeys: number}>}
+ */
+async function pruneOrphanHdIcons() {
+  let all;
+  let bar;
+  try {
+    [all, bar] = await Promise.all([
+      chrome.storage.local.get(null),
+      getBookmarkBarTree()
+    ]);
+  } catch {
+    return { removed: 0, removedKeys: 0 };
+  }
+  if (!all || typeof all !== 'object') return { removed: 0, removedKeys: 0 };
+
+  const referenced = collectHttpOrigins(bar && bar.children);
+  const storedIndex = all[HD_STORE_INDEX];
+  const oldIndex = storedIndex && typeof storedIndex === 'object' && !Array.isArray(storedIndex)
+    ? storedIndex
+    : {};
+  /** @type {Record<string, number>} */
+  const nextIndex = {};
+  for (const [origin, time] of Object.entries(oldIndex)) {
+    if (!referenced.has(origin)) continue;
+    if (!Object.prototype.hasOwnProperty.call(all, HD_STORE_PREFIX + origin)) continue;
+    nextIndex[origin] = time;
+  }
+
+  const staleKeys = [];
+  const removedOrigins = new Set();
+  for (const key of Object.keys(all)) {
+    if (!key.startsWith(HD_STORE_PREFIX) || key === HD_STORE_INDEX) continue;
+    const origin = key.slice(HD_STORE_PREFIX.length);
+    if (!referenced.has(origin)) {
+      staleKeys.push(key);
+      removedOrigins.add(origin);
+      continue;
+    }
+    // 仍被引用但索引缺失：用原写入时间补回，避免它成为淘汰看不见的孤儿。
+    if (!(origin in nextIndex)) {
+      const entry = all[key];
+      nextIndex[origin] = entry && typeof entry.time === 'number' && Number.isFinite(entry.time)
+        ? entry.time
+        : Date.now();
+    }
+  }
+
+  const oldCount = Object.keys(oldIndex).length;
+  let indexChanged = oldCount !== Object.keys(nextIndex).length;
+  if (!indexChanged) {
+    for (const origin of Object.keys(nextIndex)) {
+      if (oldIndex[origin] !== nextIndex[origin]) { indexChanged = true; break; }
+    }
+  }
+  if (!staleKeys.length && !indexChanged) return { removed: 0, removedKeys: 0 };
+
+  try {
+    if (staleKeys.length) await chrome.storage.local.remove(staleKeys);
+    if (indexChanged) await chrome.storage.local.set({ [HD_STORE_INDEX]: nextIndex });
+  } catch {
+    return { removed: 0, removedKeys: 0 };
+  }
+  if (indexChanged) hdIndexPromise = Promise.resolve(nextIndex);
+  for (const origin of removedOrigins) {
+    hdIconCache.delete(origin);
+    hdTouched.delete(origin);
+  }
+  return { removed: removedOrigins.size, removedKeys: staleKeys.length };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1028,6 +1268,9 @@ let broadcastTimer = 0;
  * 导入期间直接静音，结束时补发一次。
  */
 let importInFlight = 0;
+// 是否需要在下一轮变更广播前回收「已没有任何书签引用」的图标缓存。
+// 由 onRemoved / onMoved 置位；导入期间不执行，结束时 scheduleBroadcast 会补上。
+let iconPruneNeeded = false;
 
 function scheduleBroadcast() {
   // 导入期间不发中间态：结束时由 endImport() 统一补发一次
@@ -1040,6 +1283,13 @@ async function broadcastChange() {
   // 顺手刷新本地缓存：书签变了，内容脚本下次冷启动读到的必须是最新的一份，
   // 否则重启后首帧会先显示旧书签、再被后台纠正一次。
   getBookmarkBarTree().then(cacheBookmarkTree).catch(() => {});
+
+  // 删除 / 移出书签后回收图标缓存。放在广播前完成，页面收到 ibb:changed
+  // 重新拉取书签树时，已删站点的 img 不会再从后台内存缓存里被重新要回来。
+  if (iconPruneNeeded && importInFlight === 0) {
+    iconPruneNeeded = false;
+    await pruneOrphanHdIcons().catch(() => { iconPruneNeeded = true; });
+  }
 
   let tabs = [];
   try {
@@ -1054,6 +1304,30 @@ async function broadcastChange() {
   );
 }
 
+/**
+ * 访问站点后发现图标有变：通知各标签页里的书签栏与已展开菜单就地换图。
+ * 只是显示层增强，发送失败不影响缓存已经更新的事实。
+ * @param {string} origin
+ * @param {string} dataUrl
+ */
+async function broadcastHdIconUpdated(origin, dataUrl) {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch {
+    return;
+  }
+  await Promise.allSettled(
+    tabs
+      .filter((tab) => tab && typeof tab.id === 'number')
+      .map((tab) => chrome.tabs.sendMessage(tab.id, {
+        type: 'ibb:hd-icon-updated',
+        origin,
+        dataUrl
+      }))
+  );
+}
+
 for (const eventName of [
   'onCreated',
   'onRemoved',
@@ -1064,6 +1338,15 @@ for (const eventName of [
 ]) {
   const event = chrome.bookmarks[eventName];
   if (event && typeof event.addListener === 'function') event.addListener(scheduleBroadcast);
+}
+
+// 删除书签、整删文件夹、把书签移出书签栏：标记需要按剩余引用回收图标缓存。
+// 广播仍由上面的统一监听去抖；这里只置位，导入期间的中间删除不会立即执行。
+for (const eventName of ['onRemoved', 'onMoved']) {
+  const event = chrome.bookmarks[eventName];
+  if (event && typeof event.addListener === 'function') {
+    event.addListener(() => { iconPruneNeeded = true; });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1585,27 +1868,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  /* 访问触发更新：内容脚本在每个页面启动后报告当前网址。只处理已有成功
+   * 图标的 origin：抓到不同图标才替换并推送；同图或失败都保留原图。
+   * 不访问就不会走到这里，因此未访问站点的图标不会变。 */
+  if (message.type === 'ibb:refresh-icon-on-visit') {
+    let origin = '';
+    try {
+      const parsed = new URL(String(message.url || ''));
+      if (/^https?:$/.test(parsed.protocol)) origin = parsed.origin;
+    } catch {
+      /* 非网址或非法输入：没有可复查的站点 */
+    }
+    if (!origin) {
+      sendResponse({ ok: true, changed: false, skipped: true });
+      return;
+    }
+    refreshHdIconAfterVisit(origin)
+      .then((result) => sendResponse({
+        ok: true,
+        origin,
+        changed: Boolean(result && result.changed),
+        dataUrl: result && result.changed ? result.dataUrl : null,
+        failed: Boolean(result && result.failed)
+      }))
+      .catch((error) => sendResponse({ ok: false, origin, changed: false, error: String((error && error.message) || error) }));
+    return true;
+  }
+
   /* 批量预取：内容脚本在渲染前把「已经缓存好的」高清图标一次性拿走，
    * 这样书签栏和文件夹菜单的首帧就是高清图，不会先显示 16px 再替换。
    * 只读缓存，一个网络请求都不发。 */
   /* 导出书签时用：把持久化缓存里所有可用的图标一次性交出去。
    * 与 ibb:get-hd-icons 的区别：那个要传 urls 且上限 500 条，用于渲染时批量预取；
    * 这个不传参、直接扫全量存储，因为导出要覆盖整棵书签树（可能上千站点）。
-   * 只读缓存、不发任何网络请求；已过期或结构过旧的条目跳过。 */
+   * 只读缓存、不发任何网络请求；成功图标永久有效，失败记录与结构过旧的跳过。 */
   if (message.type === 'ibb:get-all-hd-icons') {
     (async () => {
       try {
         const all = await chrome.storage.local.get(null);
         /** @type {Record<string, string>} */
         const icons = {};
-        const now = Date.now();
         for (const [key, entry] of Object.entries(all || {})) {
           if (!key.startsWith(HD_STORE_PREFIX) || key === HD_STORE_INDEX) continue;
           if (!entry || typeof entry.time !== 'number') continue;
           // 缺 ver 字段的是早期写入的条目，value 同样是 data URL，照常可用
           if (entry.ver != null && entry.ver !== HD_CACHE_VER) continue;
           if (typeof entry.value !== 'string' || !entry.value) continue;
-          if (now - entry.time >= HD_TTL_OK) continue;
           icons[key.slice(HD_STORE_PREFIX.length)] = entry.value;
         }
         sendResponse({ ok: true, icons, count: Object.keys(icons).length });
@@ -1641,14 +1949,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           seen.add(origin);
 
           const mem = hdIconCache.get(origin);
-          if (mem) {
-            const ttl = mem.value ? HD_TTL_OK : HD_TTL_FAIL;
-            if (Date.now() - mem.time < ttl) {
-              if (typeof mem.value === 'string') icons[origin] = mem.value;
-              else missing.push(origin);
-              hdStats.memoryHits += 1;
-              continue;
-            }
+          if (mem && hdRecordUsable(mem.value, mem.time)) {
+            if (typeof mem.value === 'string' && mem.value) icons[origin] = mem.value;
+            else missing.push(origin);
+            hdStats.memoryHits += 1;
+            continue;
           }
           pending.push(origin);
         }
@@ -1663,15 +1968,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (!entry || typeof entry.time !== 'number') continue;
             // 缺 ver 的早期条目照样可用，只有记录了别的版本号才算旧结构
             if (entry.ver != null && entry.ver !== HD_CACHE_VER) continue;
-            const value = typeof entry.value === 'string' ? entry.value : null;
-            const ttl = value ? HD_TTL_OK : HD_TTL_FAIL;
-            if (now - entry.time >= ttl) continue;
+            const value = typeof entry.value === 'string' && entry.value ? entry.value : null;
+            if (!hdRecordUsable(value, entry.time, now)) continue;
             // 已知「没图标」的站点也回报给前端，让它在首帧就直接落首字母块，
             // 而不是每次都先试本地图标、再失败、再降级 —— 那才是「丢失重建」的观感来源。
             if (value) icons[origin] = value;
             else missing.push(origin);
             evictMemoryIcons();
-            hdIconCache.set(origin, { value, time: entry.time });
+            hdIconCache.set(origin, recordToMemory({ value, time: entry.time, failedAt: entry.failedAt }));
             hdStats.storeHits += 1;
           }
         }
@@ -1714,10 +2018,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       for (const origin of targets) {
         if (todo.length >= HD_WARM_MAX) break;
         const mem = hdIconCache.get(origin);
-        if (mem) {
-          const ttl = mem.value ? HD_TTL_OK : HD_TTL_FAIL;
-          if (Date.now() - mem.time < ttl) continue;
-        }
+        if (mem && hdRecordUsable(mem.value, mem.time)) continue;
         const stored = await readStoredHdIcon(origin);
         if (stored !== undefined) continue; // 有记录（含 null 失败记录）就不重抓
         todo.push(origin);
